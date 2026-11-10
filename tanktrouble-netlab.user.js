@@ -4719,6 +4719,7 @@
 	/** G：无修饰键、不 preventDefault、输入框内忽略；游戏自己也用 G 时两边各做各的。 */
 	function handleBallHiddenKey(ev) {
 		if (!ev || ev.code !== 'KeyG') return false;
+		if (ev.defaultPrevented) return false;      // 别的 mod/扩展已处理此键 → 不抢（防冲突）
 		if (ev.ctrlKey || ev.shiftKey || ev.altKey || ev.metaKey) return false;
 		if (ev.repeat) return false;
 		if (isEditableTarget(ev.target)) return false;
@@ -5045,6 +5046,7 @@
 			href: location.href,
 			ua: navigator.userAgent,
 			prefersReducedMotion: reducedMotion(),
+			hooks: hookHealth(),
 			glowLast: {
 				ball: (hudBall && hudBall.__glowLast) || null,
 				dot: (hud && hud.querySelector('#ttn-dot') && hud.querySelector('#ttn-dot').__glowLast) || null
@@ -5278,7 +5280,21 @@
 		return rep;
 	}
 
-	/* ============================ ⑤ 启动 ============================ */
+	/* 冲突自检：别的 mod / 扩展可能在我们之后替换 window.WebSocket 或渲染方法，
+	 * 那样游戏的帧流不到我们这里（HUD 会一直灰）。只读取状态，不改变任何行为。 */
+	function hookHealth() {
+		try {
+			const cur = window.WebSocket;
+			let ws;
+			if (cur === WrappedWS) ws = 'ttn';
+			else if (cur && cur.__ttnWrapped) ws = 'ttn-chained';
+			else if (cur === RealWS) ws = 'native-not-wrapped';
+			else ws = 'foreign';
+			return { ws: ws, hasRealWS: (typeof RealWS === 'function'), hasWrappedWS: (typeof WrappedWS === 'function') };
+		} catch (e) { return { ws: 'unknown', err: String(e && e.message) }; }
+	}
+
+/* ============================ ⑤ 启动 ============================ */
 
 	addEventListener('keydown', ev => {
 		/* G：无修饰键，不 preventDefault（游戏可能也用 G），输入框内忽略。 */
@@ -5417,5 +5433,16 @@
 	console.log('%c[TT NetLab v' + VERSION + '] loaded. Press Ctrl+Shift+E in a match to export a report.', 'color:#4ade80');
 	console.log('[TTN] console API: __TTN__.report() / export() / conns / tankWatch');
 	console.log('[TTN] region probe: __TTN__.probeRegions(30)');
+	/* 冲突自检：6 秒后看一眼我们的 WebSocket 钩子还在不在最外层，被顶掉只提醒一次。 */
+	setTimeout(function () {
+		try {
+			const h = hookHealth();
+			if (h.ws === 'foreign' || h.ws === 'native-not-wrapped') {
+				console.warn('[TTN] window.WebSocket is not our hook (state=' + h.ws +
+					'). Another mod/extension replaced it after us, so game frames may not reach the HUD. ' +
+					'Run __TTN__.report().hooks to confirm.');
+			}
+		} catch (e) {}
+	}, 6000);
 	console.log('[TTN] G hide/show speed: __TTN__.ballVis.slow = ' + ballVisTune.slow + ' (set 1 to restore normal)');
 })();
