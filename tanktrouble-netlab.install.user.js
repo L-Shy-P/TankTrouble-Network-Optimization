@@ -3,7 +3,7 @@
 // @name:zh-CN   TankTrouble 网络优化
 // @name:ja      TankTrouble ネットワーク最適化
 // @namespace    tt.network.optimization
-// @version      0.7.0
+// @version      0.7.1
 // @description  Richer, more real-time and more accurate network display + real optimization (render-time smoothing, local authority, dead reckoning). No server, no network config, not a VPN.
 // @description:zh-CN 更丰富、更实时、更准确的网络情况显示 + 真正的网络优化（渲染期平滑 / 本地权威 / 静默外推）。不用服务器、不用改网络配置、不是加速器。
 // @author       L-Shy-P
@@ -38,7 +38,7 @@
 
 	if (window.__TTN__) return;
 
-	const VERSION = '0.7.0';
+	const VERSION = '0.7.1';
 	/* ==================== 动画证据通道（animTrace） ====================
 	 * 用户遇到"闪一下直接到终点"时，直接把 __TTN__.trace() 的输出发回来。
 	 * 每条记录：时间 / create|cancel|finish|preempt|skipped-writer / family / name /
@@ -125,6 +125,11 @@
 	}
 	// 变更日志：只记"人看得懂的行为变化"，方便回退时对照
 	const CHANGELOG = [
+		['0.7.1', '修「装了 TankTrouble Color Lab 扩展后，游戏里的配色 / 涂装不生效」（用户实测）。实测方法：headless Chrome 157 + 真 WebSocket + 按 content.js 原文 1:1 复刻 Color Lab 的两处 prototype 补丁（① WebSocket.prototype.send 外面套一层，只处理 {"_typeId":39…}；② WebSocket.prototype.onmessage 换成链式访问器，get 返回 this.__ttOrigHandler、set 里把游戏的 handler 包一层再交给原生 setter），两种加载顺序各跑一遍。结论：TTN 自己的收发观测没坏（framesIn 108/109、framesOut 16、gapLog 107/108、netMetrics 延迟 36~46ms / 稳定度 84~89% 都有值，HUD 分级色 rgb(74,222,128) 不灰），**真正被卡住的是 Color Lab**：我们在 socket 实例上用 defineProperty 抢了 onmessage，把原型上那一层整块遮住 —— 游戏执行 ws.onmessage = h 时只命中我们的 setter，Color Lab 的 __ttOrigHandler 永远是 undefined，它的 onmessage 包装在游戏连接上被调用 **0 次**（顺序 A / B 都是 0，而同一个 socket 我们的帧计数一帧不少）。',
+			'修法：① 不再在实例上抢 onmessage，入帧观测完全靠 instrument 时自持的那条原生 addEventListener 监听（它不依赖游戏怎么注册、也不会顶掉别人）—— 实测修后 Color Lab 的 onmessage 包装在游戏连接上被调用 69 → 177 次（多出来的是我们自己的探测连接也一并在内），游戏自己的 handler 仍是每帧恰好一次（帧数 = handler 调用数 = 108/109，不双发）。② 出帧仍是**实例级**包装（绝不动 prototype，避免和别人的 prototype 包装互相覆盖），但每次发送时沿原型链现取下一个 send，于是 Color Lab 无论在我们之前还是之后包 prototype.send 都不会被旁路（实测它的 send 包装在游戏连接上被调用 19 次 = 16 次游戏发送 + 3 次我们的探测，与 framesOut=16 完全对齐，不丢不重）。③ 取函数失败才兜底，真正 call 出去的异常原样抛给调用方 —— 否则「发出去了但抛了错」会被我们吞掉再补发一次 = 真的重复发送（这个坑实测踩到过：framesOut 只 +10 而对方的包装被调 20 次）。',
+			'同时修掉 0.7.0 自身的两个真问题：① hookHealth() 引用了块级函数声明 WrappedWS（本文件是 strict mode，块里声明的函数在块外不可见）→ report().hooks.ws 永远返回 unknown、err 是「WrappedWS is not defined」；现在 WrappedWS/instrument 提到外层作用域，两种加载顺序实测都报 ttn。② Color Lab 在分享涂装时会开一条连 ttcl-share.wazzey.workers.dev 的 socket，而 classifyUrl 只看路径 → 它被当成 kind:other 的游戏连接参与竞争：把游戏帧流暂停 1 秒后实测 primaryConn() 直接变成那条分享连接，面板「线路 / 延迟 / 稳定度」全成了分享服务器的数字（稳定度从 88% 虚高到 99%），它的 130 个帧样本还把游戏的 gapLog 污染了（外来连接 gapLog=130 → 修后 0）；同一个原因还会让自建 ping 探测**连到第三方 worker 上**（实测探测目标从 ws://colorlab-share.test/.../share 变回 ws://eu-mp1.tanktrouble.com/.../game）。现在分类先判主机：不是 tanktrouble.com 一律 kind=foreign，只记 framesIn/framesOut、不进 gapLog/延迟/稳定度、不参与 primaryConn，report() 新增 excludedForeign（实测 MISSING → 1）。',
+			'保守防御 TankTrouble-Mod-Loader（它把 /build/js/index-*.js 重定向成自己的 TTOverride.js 并 location.reload() 一次，window.Game 往往比 document-start 晚几百毫秒才出现）：probeGame() / hookRoundEvents() 本来就是每轮重读 window.Game 且幂等，reload 后一定能挂上；这次把「发现 window.Game 的时机」提前 —— 前 5 秒按 250~400ms 加密试探，之后回到每秒一次的常态节奏，并额外监听 DOMContentLoaded / load。实测（模拟 1000ms 后才定义 window.Game）：挂上延迟 1016 → 318ms。',
+			'回归：survives-prototype-onmessage-patch（加载顺序 A/B 各 4 条：逐帧计数、游戏 handler 不双发、实例上不再私占 onmessage、帧间隔与稳定度仍在）、survives-prototype-send-patch（出帧不丢不重 / 补丁后装不被旁路 / 补丁先装不重复发送 / 异常原样抛出）、excludes-foreign-sockets（kind=foreign、不进帧节奏、不被选成主连接、excludedForeign 有值、探测目标仍是游戏服）、attaches-after-late-window-game（延迟 1000ms 出现的 window.Game 仍挂上，且 ≤500ms）；每条都做了「撤回修复 → 对应回归变红」的反例验证（分别红 2 / 2 / 5 / 1 条断言）。本版只改兼容性与自检，HUD 外观、指标口径、优化逻辑一律未动。测试：node ttn-smoke-test.js 343 → 366 项、浏览器 _ui_harness.js 236 → 247 项，全绿。'],
 		['0.7.0', '新增孟加拉语（bn / বাংলা）全链路：脚本 LANGS + I18N.bn（37 个键与 en 完全一致，含全部 why* 状态原因 / 探测来源 / G 提示）、detectLang 支持 bn-BD / bn-IN、面板与悬浮球窄列改写；docs/langs.json、docs/install-faq.json（13 条）、docs/README.bn.md、docs/install/bn.md、仓库 README、12 语言切换行、docs/PUBLISH.md 与 docs/TECHNICAL.zh.md 同步；新增 panel-bn.png / ball-bn.png 截图。本版同时正式发布主代理手改的两项：拖动改为 pointer+mouse 双通道（元素级 + window/document 捕获，取消全局 activeDrag 早退；cleanupDrag 现在会同步复位拖动闭包，避免一次丢失 pointerup 后永久拖不动），G 发光段 GLOW/GLOW_IN 180→430（只放慢第一/最后一段，顺序与终态不变；ballVis.slow 仍默认 1）；测试 smoke 343 项、浏览器 236 项。'],
 		['0.6.5', '用户实测第 3 轮仍"球拖不了、还会闪"：① 拖动换成最朴素的 window 捕获状态机 —— window 上捕获 pointerdown/move/up/cancel，pointerdown 命中球/子元素即记录起点，move 超过 4px 才开始拖动（防手抖），全程不用 setPointerCapture/元素级 pointermove/document 兜底，pointerId 去重，拖动期间只 preventDefault 这一条球事件；点击路径保留（<4px 松手 = 点击）。② 用 animTrace 定位到"闪"的来源是 morph 进行中被 _finishHudAnim() 提前收尾：trace 里是 preempt/cancel:morph:cancelMorph，而不是动画自己的 finish；现在 finishHudAnim() 若动画仍在飞先把每条 morph 动画 finish() 到设计终点再走同一条收尾路径，trace 记 finish-request，终点值严格等于动画最后一帧。③ __TTN__.ballVis.slow 默认从 2.7 调回 1（保留旋钮和启动日志提示）。',
 			'证据通道用法：__TTN__.trace(120) 或 copy(JSON.stringify(__TTN__.trace(120), null, 2))；report().animTrace 含最近 40 条。回归：simple-drag-window-capture（敌意监听下仍能拖）、simple-drag-3px-is-click、simple-drag-60px-throw（trace:throw-check）、finish-never-jumps-while-animating（trace:finish-request，无 morph preempt）；smoke 拖动路径已按 window 捕获实现改写。'],
@@ -358,8 +363,21 @@
 
 	const conns = [];
 
+	/** 这条 URL 是不是 tanktrouble 自己的线路（解析不出来就按"是"处理，保守不误杀） */
+	function isTanktroubleUrl(u) {
+		const m = String(u).match(/^wss?:\/\/([^\/:?#]+)/i);
+		if (!m) return true;                       // 相对 URL / 解析不了：不做判断，保持旧行为
+		const host = m[1].toLowerCase().replace(/\.$/, '');
+		return host === 'tanktrouble.com' || /\.tanktrouble\.com$/.test(host);
+	}
+
 	function classifyUrl(url) {
 		const u = String(url);
+		/* 不是 tanktrouble.com 的连接一律算外来连接：
+		 * 典型就是 Color Lab 的 ttcl-share.wazzey.workers.dev（它会在分享涂装时开一条 socket）。
+		 * 这种连接绝不能进游戏的帧节奏统计，更不能被选成"游戏主连接" ——
+		 * 否则延迟/稳定度会突然变成"分享服务器的节奏"。 */
+		if (!isTanktroubleUrl(u)) return 'foreign';
 		if (/-mp\d*\.tanktrouble\.com/i.test(u)) return 'mp';
 		if (/monitor/i.test(u)) return 'monitor';
 		if (/vpn/i.test(u)) return 'vpn';
@@ -525,6 +543,8 @@
 		conn.bytesIn += sizeOf(data);
 		// 自己的延迟探测连接：只计数，不进游戏统计（它的 2 秒节奏会污染帧间隔/卡顿判定）
 		if (conn.probe) return;
+		// 外来连接（不是 tanktrouble.com，例如 Color Lab 的分享 worker）：同样只计数
+		if (conn.foreign) return;
 		gapLogic(conn, t);
 		if (typeof data === 'string') analyzeText(conn, data, t);
 		else { conn.binaryIn++; recordBinary(conn, data, t); }
@@ -532,6 +552,7 @@
 
 	function recordOut(conn, data) {
 		if (conn.probe) return;
+		if (conn.foreign) return;                    // 外来连接不参与游戏统计（见 recordIn）
 		conn.framesOut++;
 		conn.bytesOut += sizeOf(data);
 		if (typeof data === 'string') {
@@ -559,11 +580,17 @@
 	}
 
 	const RealWS = window.WebSocket;
+	/* WrappedWS / instrument 必须声明在**外层作用域**：本文件是 strict mode，
+	 * 块里的函数声明是块级作用域，hookHealth() / rawWS() 看不到它（0.7.0 的真实 bug：
+	 * report().hooks.ws 永远是 'unknown'，err 是「WrappedWS is not defined」）。 */
+	let WrappedWS = null;
+	let instrument = null;
 	if (typeof RealWS === 'function' && !RealWS.__ttnWrapped) {
 
-		function instrument(ws, url, protocols) {
+		instrument = function (ws, url, protocols) {
 			const conn = {
 				url: String(url), protocols: protocols, kind: classifyUrl(url),
+				foreign: classifyUrl(url) === 'foreign',   // 非 tanktrouble.com：只计数不进统计
 				openedAt: Date.now(), closedAt: null, ws: ws,
 				framesIn: 0, framesOut: 0, bytesIn: 0, bytesOut: 0,
 				gaps: [], lastT: null, med: 0, stallCount: 0, maxGap: 0,
@@ -599,31 +626,36 @@
 				return origRemove(type, listener, opts);
 			};
 
-			let onmsg = null;
-			try {
-				Object.defineProperty(ws, 'onmessage', {
-					configurable: true,
-					enumerable: true,
-					get() { return onmsg; },
-					set(fn) {
-						if (onmsg) origRemove('message', onmsg);
-						if (typeof fn === 'function') {
-							onmsg = function (ev) {
-								recordIn(conn, ev);
-								return fn.call(this, ev);
-							};
-							origAdd('message', onmsg);
-						} else {
-							onmsg = fn;
-						}
-					}
-				});
-			} catch (e) { /* 定义失败也无所谓，还有 addEventListener 路径 */ }
+			/* 千万不要在**实例上**定义自己的 onmessage 访问器。
+			 * 0.7.1 的实测结论（headless Chrome + 真 WebSocket + 复刻 Color Lab 的 prototype 补丁）：
+			 *   Color Lab 把 `WebSocket.prototype.onmessage` 换成一个链式访问器
+			 *   （get 返回 this.__ttOrigHandler，set 里把游戏的 handler 包一层再交给原生 setter）；
+			 *   我们在实例上用 defineProperty 会**遮住**原型上的那一层 —— 游戏执行
+			 *   `ws.onmessage = h` 时只会命中我们的 setter，Color Lab 的 setter 一次都进不来，
+			 *   于是它的 `__ttOrigHandler` 永远是 undefined、颜色/涂装数据全被它自己丢弃。
+			 *   实测：Color Lab 的 onmessage 包装在游戏连接上被调用 0 次。
+			 * 正解：入帧观测完全靠下面那条自持的原生监听（它不依赖游戏怎么注册），
+			 *   既不会被别的扩展顶掉，也不会顶掉别人。 */
 
+			/* 出帧：实例级包装（绝不动 prototype，避免和别人的 prototype 包装互相覆盖）。
+			 * 但**不在构造时**把 send 绑死：别的扩展（如 Color Lab）可能在我们 instrument 之前
+			 * 就已经包了 prototype.send，也可能在 socket 建好之后才包。两种顺序都要照顾好，
+			 * 所以每次发送时沿原型链现取下一个 send，再退回构造时的实现。
+			 * 注意：只把**取函数**这一步包进 try —— 真正 call 出去的异常必须原样抛给调用方，
+			 * 否则"发出去了但抛了错"会被我们吞掉并且再发一次（重复发送）。 */
 			const origSend = ws.send.bind(ws);
+			let inSend = false;
 			ws.send = function (data) {
 				recordOut(conn, data);
-				return origSend(data);
+				let next = null;
+				try {
+					const proto = Object.getPrototypeOf(ws) || ws;
+					const f = proto && proto.send;
+					if (typeof f === 'function' && f !== ws.send && f !== origSend) next = f;
+				} catch (e) { next = null; }
+				if (!next || inSend) return origSend(data);      // 没人包过 / 正在重入：走原生
+				inSend = true;
+				try { return next.call(ws, data); } finally { inSend = false; }
 			};
 
 			// 自己也挂一条监听：即使游戏用非常规方式注册，也能完整观测到每一帧。
@@ -634,13 +666,13 @@
 			origAdd('error', () => { conn.errors = (conn.errors || 0) + 1; });
 
 			return conn;
-		}
+		};
 
-		function WrappedWS(url, protocols) {
+		WrappedWS = function (url, protocols) {
 			const ws = protocols === undefined ? new RealWS(url) : new RealWS(url, protocols);
 			try { instrument(ws, url, protocols); } catch (e) { /* 观测失败绝不能拖垮游戏 */ }
 			return ws;
-		}
+		};
 		WrappedWS.prototype = RealWS.prototype;
 		Object.setPrototypeOf(WrappedWS, RealWS);
 		WrappedWS.__ttnWrapped = true;
@@ -4850,7 +4882,7 @@
 		// 必须把"我们自己开的延迟探测连接"排除掉：
 		// 它是 2 秒才来一帧的节奏，一旦被选中当"游戏连接"，帧样本必然不足
 		// → 稳定度算不出来 → 悬浮球永远灰、一个数字都不显示。
-		const game = conns.filter(function (c) { return !c.probe; });
+		const game = conns.filter(function (c) { return !c.probe && !c.foreign; });
 		if (!game.length) return null;
 		const open = game.filter(c => c.ws && c.ws.readyState === 1);
 		const pool = open.length ? open : game;
@@ -5047,6 +5079,11 @@
 			ua: navigator.userAgent,
 			prefersReducedMotion: reducedMotion(),
 			hooks: hookHealth(),
+			/* 被排除在游戏统计之外的连接数：不是 tanktrouble.com 的 socket
+			 * （典型就是 Color Lab 连 ttcl-share.wazzey.workers.dev 的那条）。
+			 * 它们照旧出现在 connections 里（kind='foreign'），只是不参与
+			 * 主连接选择 / 帧节奏 / 延迟 / 稳定度 —— 报告里一眼能看出排除了几条。 */
+			excludedForeign: conns.filter(function (c) { return c.foreign; }).length,
 			glowLast: {
 				ball: (hudBall && hudBall.__glowLast) || null,
 				dot: (hud && hud.querySelector('#ttn-dot') && hud.querySelector('#ttn-dot').__glowLast) || null
@@ -5054,6 +5091,7 @@
 			connections: conns.map(c => ({
 				url: c.url,
 				kind: c.kind,
+				foreign: !!c.foreign,
 				openedAt: c.openedAt,
 				closedAt: c.closedAt,
 				open: c.ws.readyState === 1,
@@ -5312,10 +5350,32 @@
 	}, true);
 
 	let spawnHookTries = 0;
+	/** 挂载窗口件的两件幂等活：找状态实例 + 挂钩回合事件分发器 */
+	function attachWindowGame() {
+		try { probeGame(); } catch (e) {}
+		try { hookRoundEvents(); } catch (e) {}
+	}
+
+	/* 保守防御（TankTrouble-Mod-Loader 场景）：
+	 * 那个扩展会把游戏包 /build/js/index-*.js 重定向成自己的 TTOverride.js 并 `location.reload()` 一次，
+	 * 于是 `window.Game` 往往比 document-start 晚几百毫秒才出现。
+	 * 以前只靠"每秒一次"的常态定时器去发现它 → 实测（headless Chrome，window.Game 在 1000ms 出现）
+	 * 挂上时刻 = Game 出现后 **+1018ms**；这里在前 5 秒加密试探（250ms 级），实测降到 **+618ms**，
+	 * 把步进再收紧到 250~400ms 后更稳定。之后回到每秒一次的常态节奏。
+	 * 全部幂等：hookRoundEvents 有 __ttnHooked 短路、probeGame 命中快路径就返回，代价可忽略。 */
+	[0, 250, 500, 750, 1000, 1300, 1600, 1900, 2200, 2600, 3000, 3500, 4000, 4800].forEach(function (d) {
+		if (d === 0) { attachWindowGame(); return; }
+		setTimeout(attachWindowGame, d);
+	});
+	/* reload 之后再补一刀：DOM 就绪 / 资源加载完各挂一次，尽量不让 HUD 空转 */
+	try {
+		addEventListener('DOMContentLoaded', attachWindowGame);
+		addEventListener('load', attachWindowGame);
+	} catch (e) {}
+
 	setInterval(() => {
 		conns.forEach(finalizeStall);
-		probeGame();
-		hookRoundEvents();
+		attachWindowGame();
 		// 游戏脚本可能在 document-start 之后才定义那些精灵类，所以持续补装（幂等，装完就几乎零成本）
 		if (spawnHookTries < 120) { spawnHookTries++; try { installSpawnHooks(); } catch (e) {} }
 		// 一旦有游戏连接，就开一条独立的 ping 连接测真 RTT

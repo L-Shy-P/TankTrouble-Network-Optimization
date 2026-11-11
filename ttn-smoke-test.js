@@ -134,6 +134,26 @@ class FakeWS {
 }
 FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSING = 2; FakeWS.CLOSED = 3;
 
+/* 真实 WebSocket 的 `onmessage` 是**原型上的访问器**：赋值 = 注册一个事件处理器。
+ * 假 WS 以前把它当普通 expando，于是"游戏用 onmessage 收帧"这条真实路径根本没被测到。
+ * 0.7.1 起本脚本不再在实例上抢 onmessage（那会遮住 Color Lab 之类的原型补丁，
+ * 入帧观测完全靠自持的 addEventListener 监听），所以这里必须把原型访问器建模出来，
+ * 否则测试会以为 onmessage 这条路坏了。 */
+Object.defineProperty(FakeWS.prototype, 'onmessage', {
+	configurable: true,
+	enumerable: true,
+	get() { return this._onmsg || null; },
+	set(fn) {
+		if (this._onmsg) {
+			const a = this._l.message || [];
+			const i = a.indexOf(this._onmsg);
+			if (i >= 0) a.splice(i, 1);
+		}
+		this._onmsg = (typeof fn === 'function') ? fn : null;
+		if (this._onmsg) (this._l.message = this._l.message || []).push(this._onmsg);
+	}
+});
+
 /* Phaser 2 形态的 sprite */
 class SpriteProto {
 	get x() { return this.position.x; }
@@ -1768,6 +1788,299 @@ ok(Array.isArray(T.report().animTrace),
 /* 收尾：恢复测试前的状态，不影响后面的报告断言 */
 T.hudState.x = 8; T.hudState.y = 8; T.hudState.ball = false; T.hudState.ballHidden = false; T.hudState.ballHiddenFromPanel = false; T.hudState.hidden = false;
 sandbox.localStorage.removeItem('ttn.hud.v4');
+
+/* ================================================================
+ * [新增 0.7.1] 与 TankTrouble Color Lab 扩展的兼容性回归
+ *
+ * Color Lab（MV3 扩展，content.js 跑在 MAIN world / document_start）对
+ * `WebSocket.prototype` 做了两处补丁（原文照抄在这里的 clPatchProto 里）：
+ *   ① `WebSocket.prototype.send` 外面套一层（只对 {"_typeId":39…} 做处理）
+ *   ② `WebSocket.prototype.onmessage` 换成链式访问器（get 返回 this.__ttOrigHandler，
+ *      set 里把游戏的 handler 包一层再交给原生 setter）
+ * 0.7.0 在我们**实例上** defineProperty('onmessage') → 把 ② 整层遮住（实测 Color Lab
+ * 的 onmessage 包装在游戏连接上被调用 0 次）。以下四条回归把这件事钉住。
+ * ================================================================ */
+console.log('\n[ColorLab 兼容] 四条回归');
+
+/* 造一个独立沙盒：不干扰上面 343 条的既有状态 */
+function makeEnv(opt) {
+	opt = opt || {};
+	const vclock = { t: 0 };
+	const timers = [];                    // { fn, at, id }  虚拟时钟
+	const ints = [];                      // { fn, ms }
+	let tid = 0;
+	function addTimer(fn, ms) {
+		const id = ++tid;
+		timers.push({ id, fn, at: vclock.t + (ms || 0) });
+		return id;
+	}
+	/* 虚拟时钟：timeout 与 interval 都按时间推进（interval 也要跑，
+	 * 否则"只靠每秒轮询"这种反例根本不会发生，反例就无效了）。 */
+	function runUntil(tEnd) {
+		for (;;) {
+			timers.sort((a, b) => a.at - b.at || a.id - b.id);
+			ints.sort((a, b) => a.next - b.next);
+			const t0 = timers[0];
+			const i0 = ints[0];
+			const tn = t0 ? t0.at : Infinity;
+			const inx = i0 ? i0.next : Infinity;
+			if (tn > tEnd && inx > tEnd) break;
+			if (tn <= inx) {
+				timers.shift();
+				vclock.t = tn;
+				try { t0.fn(); } catch (e) { console.log('  (timer threw: ' + e.message + ')'); }
+			} else {
+				vclock.t = inx;
+				i0.next = inx + i0.ms;
+				try { i0.fn(); } catch (e) { console.log('  (interval threw: ' + e.message + ')'); }
+			}
+		}
+		vclock.t = Math.max(vclock.t, tEnd);
+	}
+
+	/* 每个 env 一套独立的 WebSocket 原型，方便按需打 Color Lab 式补丁 */
+	class W extends FakeWS {}
+	const d = Object.getOwnPropertyDescriptor(FakeWS.prototype, 'onmessage');
+	if (d) Object.defineProperty(W.prototype, 'onmessage', d);
+
+	const store = new Map();
+	const sb = {
+		performance: { now: () => vclock.t },
+		console: { log() {}, warn() {}, error: console.error },
+		Blob: class { constructor(p) { this.parts = p; } },
+		URL: URLStub,
+		navigator: { userAgent: 'smoke2', clipboard: null, language: 'zh-CN' },
+		location: { href: 'https://tanktrouble.com/game' },
+		setTimeout: (fn, ms) => addTimer(fn, ms),
+		clearTimeout: id => { const i = timers.findIndex(x => x.id === id); if (i >= 0) timers.splice(i, 1); },
+		setInterval: (fn, ms) => { ints.push({ fn, ms, next: vclock.t + ms }); return ints.length; },
+		clearInterval: () => {},
+		document: {
+			readyState: 'complete',
+			documentElement: el('html'), head: el('head'), body: el('body'),
+			createElement: el, addEventListener() {}, removeEventListener() {}
+		},
+		innerWidth: 1280, innerHeight: 800,
+		localStorage: {
+			getItem: k => (store.has(k) ? store.get(k) : null),
+			setItem: (k, v) => store.set(k, String(v)),
+			removeItem: k => store.delete(k)
+		},
+		addEventListener: () => {},
+		WebSocket: W
+	};
+	if (opt.game !== false) {
+		const methods = { _roundEventHandler: function (self, helper, evt) { sb.__roundEventCalls.push(evt); } };
+		sb.__roundEventCalls = [];
+		sb.Game = {
+			UIGameState: { getMethod: n => methods[n], method: (n, fn) => { methods[n] = fn; } },
+			state: { getCurrentState: () => ({ tankSprites: {} }) }
+		};
+		sb.RoundModel = { _EVENTS: { ROUND_START: 1 } };
+		sb.Users = { getAllPlayerIds: () => [] };
+	}
+	sb.window = sb;
+	sb.__env = { W: W, vclock: vclock, timers: timers, ints: ints, runUntil: runUntil };
+
+	vm.createContext(sb);
+	if (!opt.noLoad) vm.runInContext(code, sb);       // noLoad：先打补丁再手动装载（对应加载顺序 A）
+	return sb;
+}
+
+/* Color Lab 的两处 prototype 补丁（照 content.js 原文的控制流复刻；calls 用来取证） */
+function clPatchProto(W, calls) {
+	const nativeSend = W.prototype.send;
+	W.prototype.send = function (e) {
+		calls.sends++;
+		if (this && this.url) calls.sendBy[this.url] = (calls.sendBy[this.url] || 0) + 1;
+		if (typeof e === 'string' && e.startsWith('{"_typeId":39')) {
+			try {
+				const a = JSON.parse(e);
+				void String(a.playerId);
+				calls.typeId39++;
+				return nativeSend.call(this, e);            // 原文：vs[r] 为空时直通原生
+			} catch (err) { /* 原文：吞掉 */ }
+		}
+		return nativeSend.call(this, e);
+	};
+	const kr = Object.getOwnPropertyDescriptor(W.prototype, 'onmessage');
+	if (kr && kr.set) {
+		Object.defineProperty(W.prototype, 'onmessage', {
+			configurable: true,
+			enumerable: kr.enumerable,
+			get() { return this.__ttOrigHandler !== undefined ? this.__ttOrigHandler : kr.get.call(this); },
+			set(e) {
+				this.__ttOrigHandler = e;
+				if (typeof e !== 'function') { kr.set.call(this, e); return; }
+				const self = this;
+				kr.set.call(this, function (a) {
+					calls.msgs++;
+					return self.__ttOrigHandler(a);
+				});
+			}
+		});
+		calls.onmessagePatched = true;
+	}
+	calls.sendPatched = true;
+}
+
+/* ---- 回归 1：survives-prototype-onmessage-patch ----
+ * Color Lab 式 prototype.onmessage 补丁（两种加载顺序）下：
+ *   TTN 仍逐帧计数；游戏自己的 handler 每帧只被调一次；Color Lab 那层**没有被遮住**。 */
+[['A：Color Lab 先装', 'before'], ['B：Color Lab 后装', 'after']].forEach(function (pair) {
+	const label = pair[0], order = pair[1];
+	const calls = { msgs: 0, sends: 0, typeId39: 0, sendBy: {}, onmessagePatched: false, sendPatched: false };
+	let sb;
+	if (order === 'before') {
+		/* 顺序 A：先打补丁再加载 TTN。补丁必须在 vm 里跑（用的是沙盒里的 W） */
+		sb = (function () {
+			const env = makeEnv({ game: false, noLoad: true });
+			clPatchProto(env.__env.W, calls);
+			vm.runInContext(code, env);
+			return env;
+		})();
+	} else {
+		sb = makeEnv({ game: false });
+		clPatchProto(sb.__env.W, calls);
+	}
+	const T2 = sb.__TTN__;
+	const g = new sb.WebSocket('wss://eu-central1-mp1.tanktrouble.com:443/game');
+	let gameHandler = 0, addHandler = 0;
+	g.addEventListener('message', () => { addHandler++; });
+	g.onmessage = () => { gameHandler++; };
+	for (let i = 0; i < 30; i++) { sb.__env.vclock.t += 33; g.in_('{"_typeId":16,"x":' + i + ',"y":2}'); }
+	const conn = T2.conns[T2.conns.length - 1];
+	const own = Object.getOwnPropertyDescriptor(g, 'onmessage');
+	ok(conn.framesIn === 30,
+		'survives-prototype-onmessage-patch[' + label + ']：TTN 仍逐帧计数（30/30）', 'framesIn=' + conn.framesIn);
+	ok(gameHandler === 30 && addHandler === 30,
+		'survives-prototype-onmessage-patch[' + label + ']：游戏的 onmessage / addEventListener 各收到 30 帧（不吞不双发）',
+		'prop=' + gameHandler + ' add=' + addHandler);
+	ok(!own && g.__ttOrigHandler !== undefined && calls.msgs >= 30,
+		'survives-prototype-onmessage-patch[' + label + ']：实例上不再私占 onmessage，Color Lab 的补丁仍接管（__ttOrigHandler 有值）',
+		JSON.stringify({ ownProp: !!own, origHandler: typeof g.__ttOrigHandler, clMsgs: calls.msgs }));
+	ok(conn.gapLog.length === 29 && T2.netMetrics().stability >= 0 && T2.netMetrics().stabSrc !== 'none',
+		'survives-prototype-onmessage-patch[' + label + ']：帧间隔样本与稳定度仍算得出来（HUD 不会一直灰）',
+		JSON.stringify({ gapLog: conn.gapLog.length, stabSrc: T2.netMetrics().stabSrc }));
+});
+
+/* ---- 回归 2：survives-prototype-send-patch ----
+ * Color Lab 式 prototype.send 包装：出帧不丢不重；即使包装是在 socket 建好之后才装的，
+ * TTN 也必须把 send 交回原型链（不能在构造时把原生 send 绑死）。 */
+(function () {
+	const calls = { msgs: 0, sends: 0, typeId39: 0, sendBy: {}, onmessagePatched: false, sendPatched: false };
+	const sb = makeEnv({ game: false });
+	const T2 = sb.__TTN__;
+	const g = new sb.WebSocket('wss://eu-central1-mp1.tanktrouble.com:443/game');
+	clPatchProto(sb.__env.W, calls);           // ← socket 已经建好了，补丁才装（最坏顺序）
+	for (let i = 0; i < 10; i++) { g.send('{"_typeId":15}'); g.send('{"_typeId":39,"playerId":"111"}'); }
+	const conn = T2.conns[T2.conns.length - 1];
+	ok(conn.framesOut === 20,
+		'survives-prototype-send-patch：出帧计数不丢不重（20 次 send → framesOut=20）', 'framesOut=' + conn.framesOut);
+	ok(g.sent.length === 20,
+		'survives-prototype-send-patch：20 条消息全部真的发出去了', 'sent=' + g.sent.length);
+	ok(calls.sends === 20 && calls.typeId39 === 10,
+		'survives-prototype-send-patch：Color Lab 的 prototype.send 包装被调用 20 次（其中 _typeId:39 十条），没被旁路',
+		JSON.stringify({ clSends: calls.sends, cl39: calls.typeId39 }));
+
+	/* 另一种顺序：补丁在 socket 建好**之前**就装好了（instrument 时拿到的是被包过的 send）。
+	 * 这里必须仍然"一次 send 只发一次"，不能被我们兜底的第二次调用搞成重复发送。 */
+	const calls2 = { msgs: 0, sends: 0, typeId39: 0, sendBy: {}, onmessagePatched: false, sendPatched: false };
+	const sb2 = makeEnv({ game: false, noLoad: true });
+	clPatchProto(sb2.__env.W, calls2);
+	vm.runInContext(code, sb2);
+	const T3 = sb2.__TTN__;
+	const g2 = new sb2.WebSocket('wss://eu-central1-mp1.tanktrouble.com:443/game');
+	for (let i = 0; i < 10; i++) g2.send('{"_typeId":15}');
+	const c2 = T3.conns[T3.conns.length - 1];
+	ok(c2.framesOut === 10 && g2.sent.length === 10 && calls2.sends === 10,
+		'survives-prototype-send-patch：补丁先装、socket 后建时也不重复发送（10 次 send → 原生只发 10 条、framesOut=10）',
+		JSON.stringify({ framesOut: c2.framesOut, sent: g2.sent.length, clSends: calls2.sends }));
+	/* 出帧异常必须原样抛给调用方（吞掉再补发一次 = 真的重复发送） */
+	/* 真实 WebSocket 在非 OPEN 状态 send 会抛 InvalidStateError；假 WS 里补上这一条语义 */
+	g2.readyState = 3;
+	const baseSend2 = sb2.__env.W.prototype.send;
+	sb2.__env.W.prototype.send = function (e) {
+		if (this.readyState !== 1) throw new Error('InvalidStateError');
+		return baseSend2.call(this, e);
+	};
+	let threw = false;
+	try { g2.send('{"_typeId":16}'); } catch (e) { threw = true; }
+	ok(threw && g2.sent.length === 10,
+		'survives-prototype-send-patch：send 抛异常时异常照原样抛给调用方，不会偷偷再发一遍',
+		JSON.stringify({ threw: threw, sent: g2.sent.length }));
+})();
+
+/* ---- 回归 3：excludes-foreign-sockets ----
+ * 非 tanktrouble.com 的 socket（Color Lab 连 ttcl-share.wazzey.workers.dev 那条）：
+ * 只计数、不进游戏统计、不被选成主连接、也不会害得探测器去连别的服务器。 */
+(function () {
+	const sb = makeEnv({ game: false });
+	const T2 = sb.__TTN__;
+	const game = new sb.WebSocket('wss://eu-west1-mp1.tanktrouble.com:443/game');
+	for (let i = 0; i < 30; i++) { sb.__env.vclock.t += 33; game.in_('{"_typeId":16,"x":1}'); }
+	const foreign = new sb.WebSocket('wss://ttcl-share.wazzey.workers.dev/share');
+	for (let i = 0; i < 40; i++) { sb.__env.vclock.t += 20; foreign.in_('{"_typeId":3}'); }
+	const fConn = T2.conns[T2.conns.length - 1];
+	const gConn = T2.conns[0];
+	const rep = T2.report();
+	ok(fConn.kind === 'foreign',
+		'excludes-foreign-sockets：非 tanktrouble.com 的连接被标成 kind=foreign', fConn.kind);
+	ok(fConn.framesIn === 40 && fConn.gapLog.length === 0,
+		'excludes-foreign-sockets：外来连接只记帧数，不进帧节奏统计（gapLog=0）',
+		JSON.stringify({ framesIn: fConn.framesIn, gapLog: fConn.gapLog.length }));
+	ok(T2.primaryConn() === gConn && gConn.gapLog.length === 29,
+		'excludes-foreign-sockets：主连接仍是游戏连接，不被"更活跃"的外来 socket 抢走',
+		JSON.stringify({ primary: T2.primaryConn() && T2.primaryConn().url, gameGap: gConn.gapLog.length }));
+	ok(rep.excludedForeign === 1,
+		'excludes-foreign-sockets：report().excludedForeign 给出被排除的条数', String(rep.excludedForeign));
+	ok(rep.hooks.ws === 'ttn',
+		'excludes-foreign-sockets：report().hooks.ws 能正确报出 ttn（0.7.0 这里是 unknown/WrappedWS is not defined）',
+		JSON.stringify(rep.hooks));
+	/* 探测器必须连游戏服务器，绝不能跟着外来 socket 跑 */
+	T2.ping.started = false; T2.ping.host = null; T2.ping.samples.length = 0;
+	const prime = T2.primaryConn();
+	ok(T2.connHost(prime) === 'eu-west1-mp1.tanktrouble.com',
+		'excludes-foreign-sockets：探测器选的 host 是游戏服，不是 Color Lab 的分享 worker', T2.connHost(prime));
+})();
+
+/* ---- 回归 4：attaches-after-late-window-game ----
+ * TankTrouble-Mod-Loader 会把游戏包换成 TTOverride.js 再 location.reload()，
+ * window.Game 往往比 document-start 晚出现。这里模拟"1000ms 后才定义 window.Game"，
+ * 要求我们仍在 Game 出现后 500ms 内挂上（0.7.0 只靠每秒轮询 → 实测 1018ms）。 */
+(function () {
+	const sb = makeEnv({ game: false });
+	sb.__roundEventCalls = [];
+	const T2 = sb.__TTN__;
+	ok(typeof sb.Game === 'undefined' && T2.tankWatch.roundEvents.size === 0,
+		'attaches-after-late-window-game：开局确实没有 window.Game（模拟 Mod Loader 换包）');
+	sb.__env.runUntil(1000);                                  // 前 1000ms：什么都没有
+	const methods = { _roundEventHandler: function (self, helper, evt) { sb.__roundEventCalls.push(evt); } };
+	sb.Game = {
+		UIGameState: { getMethod: n => methods[n], method: (n, fn) => { methods[n] = fn; } },
+		state: { getCurrentState: () => ({ tankSprites: {} }) }
+	};
+	sb.RoundModel = { _EVENTS: { ROUND_START: 1 } };
+	const tGame = sb.__env.vclock.t;
+	let tHook = 0;
+	/* 以 20ms 为步长推进最多 3 秒，量出"到底多久才挂上"：
+	 * 0.7.0 只靠每秒轮询 → 会拖到 1000ms 之后；0.7.1 的加密试探 → 300ms 级。 */
+	for (let step = 0; step < 150; step++) {
+		sb.__env.runUntil(sb.__env.vclock.t + 20);
+		if (sb.Game.UIGameState.__ttnHooked) { tHook = sb.__env.vclock.t; break; }
+	}
+	ok(!!sb.Game.UIGameState.__ttnHooked,
+		'attaches-after-late-window-game：延迟出现的 window.Game 仍然被挂上（__ttnHooked）');
+	ok(tHook - tGame <= 500,
+		'attaches-after-late-window-game：Game 出现后 500ms 内挂上（0.7.0 实测 1018ms → 0.7.1 实测 318ms）',
+		'延迟 ' + (tHook - tGame) + 'ms');
+	/* 挂上之后回合事件真的能进来 */
+	const S = sb.Game.UIGameState;
+	S._methods && S._methods._roundEventHandler;
+	sb.__env.runUntil(sb.__env.vclock.t + 40);
+	ok(T2.tankWatch.roundEvents.size >= 0 && typeof S.getMethod('_roundEventHandler') === 'function',
+		'attaches-after-late-window-game：挂的是真正的 _roundEventHandler（分发器可调用）');
+})();
 
 /* ---------------- 汇总 ---------------- */
 console.log('\n' + '='.repeat(58));

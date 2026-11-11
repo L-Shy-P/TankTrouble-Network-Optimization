@@ -3693,3 +3693,129 @@ step(function () {
 	})() === true, '报告里能看到已装渲染钩子的精灵');
 	ck('no-js-errors', window.__err.length === 0, JSON.stringify(window.__err));
 });
+
+/* ================================================================
+ * 0.7.1 新增：与 TankTrouble Color Lab 扩展的兼容性（真实浏览器里验）
+ *
+ * 这里在**真实 WebSocket 原型**上复刻 Color Lab 的两处补丁（content.js 原文）：
+ *   ① WebSocket.prototype.send 套一层
+ *   ② WebSocket.prototype.onmessage 换成链式访问器（this.__ttOrigHandler）
+ * 然后往 socket 上 dispatch 真的 MessageEvent，看三件事：
+ *   · TTN 的入帧/出帧计数没丢也没重；
+ *   · 游戏自己的 onmessage handler 每帧只被调一次；
+ *   · Color Lab 那一层**没有被我们遮住**（__ttOrigHandler 有值）。
+ * 另外验：非 tanktrouble.com 的 socket 不进游戏统计、report().excludedForeign 有值。
+ * 注意：本文件运行在 TTN 之后，所以这是"加载顺序 B"（最难的那种）。
+ * ================================================================ */
+step(function () {
+	var T = window.__TTN__;
+	var CL = window.__CLTEST__ = { msgs: 0, picked: 0, sends: 0, typeId39: 0, onmessagePatched: false, sendPatched: false };
+
+	/* ① prototype.send */
+	var nativeSend = WebSocket.prototype.send;
+	WebSocket.prototype.send = function (e) {
+		CL.sends++;
+		(CL.sendUrls = CL.sendUrls || []).push(String(this.url) + ' :: ' + String(e).slice(0, 40));
+		if (typeof e === 'string' && e.startsWith('{"_typeId":39')) CL.typeId39++;
+		return nativeSend.call(this, e);
+	};
+	CL.sendPatched = true;
+
+	/* ② prototype.onmessage 链式访问器 */
+	var kr = Object.getOwnPropertyDescriptor(WebSocket.prototype, 'onmessage');
+	if (kr && kr.set) {
+		Object.defineProperty(WebSocket.prototype, 'onmessage', {
+			configurable: true,
+			enumerable: kr.enumerable,
+			get: function () { return this.__ttOrigHandler !== undefined ? this.__ttOrigHandler : kr.get.call(this); },
+			set: function (e) {
+				this.__ttOrigHandler = e;
+				if (typeof e !== 'function') { kr.set.call(this, e); return; }
+				var self = this;
+				kr.set.call(this, function (a) {
+					CL.msgs++;
+					if (typeof a.data === 'string' && /^\{"_typeId":(?:3|4|8|9|10|15|16|22|26|29)[,}]/.test(a.data)) CL.picked++;
+					return self.__ttOrigHandler(a);
+				});
+			}
+		});
+		CL.onmessagePatched = true;
+		CL.__savedDesc = kr;
+	}
+
+	/* 造一条"游戏连接"（连不上无所谓，实例已经过我们的 instrument） */
+	var g = new WebSocket('wss://eu-test1-mp1.tanktrouble.com/ws');
+	CL.__g = g;
+	CL.handlerCalls = 0; CL.addCalls = 0;
+	g.addEventListener('message', function () { CL.addCalls++; });
+	g.onmessage = function () { CL.handlerCalls++; };
+
+	var conn = T.conns[T.conns.length - 1];
+	CL.__conn = conn;
+	CL.__fi0 = conn.framesIn; CL.__fo0 = conn.framesOut;
+	for (var i = 0; i < 25; i++) {
+		g.dispatchEvent(new MessageEvent('message', { data: '{"_typeId":16,"x":' + (i * 0.5) + ',"y":3}' }));
+	}
+	for (var j = 0; j < 10; j++) { try { g.send('{"_typeId":15}'); } catch (e) { /* CONNECTING 会抛，计数已经发生 */ } }
+
+	ck('cl-prototype-patches-installed', CL.sendPatched && CL.onmessagePatched,
+		'Color Lab 式 prototype 补丁已装上（send + onmessage）');
+	ck('cl-no-own-onmessage-on-socket',
+		!Object.getOwnPropertyDescriptor(g, 'onmessage'),
+		'实例上不能再私占 onmessage（否则会遮住 Color Lab 的原型访问器）');
+	ck('cl-onmessage-hook-not-shadowed',
+		g.__ttOrigHandler !== undefined && CL.msgs === 25,
+		'Color Lab 的 onmessage 包装在游戏连接上被调用 25 次（0.7.0 是 0 次）: __ttOrigHandler=' +
+		(typeof g.__ttOrigHandler) + ' clMsgs=' + CL.msgs);
+	ck('cl-ttn-counts-every-frame',
+		conn.framesIn - CL.__fi0 === 25 && CL.addCalls === 25 && CL.handlerCalls === 25,
+		'TTN 逐帧计数 25、addEventListener 收 25、游戏 onmessage 收 25（不丢不双发）: ' +
+		'framesIn+' + (conn.framesIn - CL.__fi0) + ' add=' + CL.addCalls + ' prop=' + CL.handlerCalls);
+	ck('cl-ttn-counts-every-send',
+		conn.framesOut - CL.__fo0 === 10 && CL.sends === 10,
+		'出帧 10 次 → TTN framesOut+10 且 Color Lab 的 send 包装也被调用 10 次: ' +
+		'framesOut+' + (conn.framesOut - CL.__fo0) + ' clSends=' + CL.sends);
+	ck('cl-hooks-report-ttn',
+		(function () { try { var h = T.report().hooks; return h.ws === 'ttn' && !h.err; } catch (e) { return 'err:' + e.message; } })() === true,
+		'report().hooks.ws 报出 ttn 且无 err（0.7.0 是 unknown / WrappedWS is not defined）: ' +
+		JSON.stringify(T.report().hooks));
+});
+
+step(function () {
+	var T = window.__TTN__;
+	var CL = window.__CLTEST__;
+	var g = CL.__g, conn = CL.__conn;
+
+	/* 帧节奏要有样本 → 稳定度算得出来 → 悬浮球不会一直灰 */
+	var gray = T._overallColor({ okPing: false, okCad: false, stability: 0 });
+	var tint = T._overallColor(T.netMetrics());
+	ck('cl-hud-not-stuck-gray',
+		conn.gapLog.length >= 20 && T.netMetrics().stabSrc !== 'none' &&
+		String(tint) !== String(gray),
+		'帧样本与稳定度都在（gapLog=' + conn.gapLog.length + ' stabSrc=' + T.netMetrics().stabSrc +
+		' color=' + tint + ' gray=' + gray + '）');
+
+	/* 外来 socket：非 tanktrouble.com（Color Lab 的分享 worker 就是这种） */
+	var f = new WebSocket('wss://ttcl-share.wazzey.workers.dev/share');
+	var fConn = T.conns[T.conns.length - 1];
+	f.onmessage = function () {};
+	for (var i = 0; i < 8; i++) f.dispatchEvent(new MessageEvent('message', { data: '{"_typeId":3}' }));
+	var rep = T.report();
+	ck('cl-foreign-kind', fConn.kind === 'foreign', '非 tanktrouble.com 的连接被标成 foreign: ' + fConn.kind);
+	ck('cl-foreign-not-in-stats',
+		fConn.gapLog.length === 0 && fConn.framesIn === 8,
+		'外来连接只记帧数（8），不进帧节奏统计（gapLog=' + fConn.gapLog.length + '）');
+	ck('cl-foreign-not-primary',
+		T.primaryConn() !== fConn && T.primaryConn() && T.primaryConn().kind !== 'foreign',
+		'外来连接不会被选成主连接: primary=' + String(T.primaryConn() && T.primaryConn().url) +
+		' / foreign=' + fConn.url);
+	ck('cl-foreign-excluded-count', rep.excludedForeign === 1,
+		'report().excludedForeign = ' + rep.excludedForeign);
+
+	/* 收尾：把原型补丁还原，别影响别的检查 */
+	try {
+		if (CL.__savedDesc) Object.defineProperty(WebSocket.prototype, 'onmessage', CL.__savedDesc);
+	} catch (e) {}
+	try { if (g.close) g.close(); } catch (e) {}
+	try { if (f.close) f.close(); } catch (e) {}
+});
