@@ -76,7 +76,15 @@ function el(tag) {
 			const i = a.indexOf(fn);
 			if (i >= 0) a.splice(i, 1);
 		},
-		fire(type, ev) { (this._l[type] || []).slice().forEach(fn => fn(ev)); },
+		fire(type, ev) {
+			const e = ev || {};
+			if (!e.target) e.target = this;
+			/* 迷你 DOM 补一条冒泡链：window/document 捕获监听要靠它收全局指针事件。 */
+			(this._l[type] || []).slice().forEach(fn => fn(e));
+			if (e.__globalFired) return;
+			e.__globalFired = true;
+			globalFire(type, e);
+		},
 		setPointerCapture() {}, releasePointerCapture() {},
 		click() { this.clicked = true; },
 		querySelector(sel) { if (!this._q[sel]) this._q[sel] = el('div'); return this._q[sel]; },
@@ -102,6 +110,19 @@ function treeColors(node) {
 	let out = (node.style && node.style.color) ? node.style.color + ' ' : '';
 	(node.children || []).forEach(c => { out += treeColors(c); });
 	return out;
+}
+
+/* 全局事件总线：迷你 DOM 没有真实捕获/冒泡，但用户的点击/拖动交互是在
+ * window/document 捕获阶段监听的 —— 这里把 fire() 冒泡出来的事件转交给全局监听器，
+ * 以便 smoke 测试能直接喂 pointerdown/pointermove/pointerup 验状态机。 */
+const globalListeners = {};
+function globalAdd(type, fn) { (globalListeners[type] = globalListeners[type] || []).push(fn); }
+function globalRemove(type, fn) {
+	const a = globalListeners[type] || [], i = a.indexOf(fn);
+	if (i >= 0) a.splice(i, 1);
+}
+function globalFire(type, ev) {
+	(globalListeners[type] || []).slice().forEach(fn => { try { fn(ev); } catch (e) {} });
 }
 
 function findEl(root, id) {
@@ -213,7 +234,7 @@ const sandbox = {
 		body: el('body'),
 		createElement: el,
 		// 真实浏览器当然有；新增的"点空白关语言菜单"等全局监听要用到
-		addEventListener() {}, removeEventListener() {}
+		addEventListener: globalAdd, removeEventListener: globalRemove
 	},
 	innerWidth: 1280,
 	innerHeight: 800,
@@ -222,7 +243,8 @@ const sandbox = {
 		setItem: (k, v) => m.set(k, String(v)),
 		removeItem: k => m.delete(k)
 	}; })(),
-	addEventListener: (t, fn) => { sandboxEvents.push({ t, fn }); },
+	addEventListener: (t, fn) => { sandboxEvents.push({ t, fn }); globalAdd(t, fn); },
+	removeEventListener: globalRemove,
 	Game: {
 		UIGameState: makeClassy(),
 		state: { getCurrentState: () => gameState }
@@ -1786,7 +1808,7 @@ ok(Array.isArray(T.report().animTrace),
 	'report() 带 animTrace 字段（用户遇到瞬变可直接把最近 40 条发回来）',
 	JSON.stringify({ animTrace: Array.isArray(T.report().animTrace), n: T.report().animTrace.length }));
 /* ================================================================
- * [新增 0.7.3] 隐藏时滑到最近边缘 + 悬停唤回 + G 的兜底
+ * 滑行开关两态 + 悬停唤回 + G 的兜底
  *
  * 用户实测（有控制台证据）：装了 0.7.2 按 G 还是回不来，只有手动把
  * ballHidden / hidden 都置 false 再 reload 才有效；当时 hudState 实测为
@@ -1795,7 +1817,7 @@ ok(Array.isArray(T.report().animTrace),
  * 这里测纯逻辑（沙盒没有 WAAPI，隐藏会一步落到终态 —— 正好用来钉"坐标必须落在边缘"
  * 这类终态断言；"滑行与动画同拍推进"由 _ui_harness.js 在真浏览器里钉时间验）。
  * ================================================================ */
-console.log('\n[18] 隐藏滑到边缘 + 悬停唤回（0.7.3）');
+console.log('\n[18] 隐藏滑到边缘 + 悬停唤回（开关两态）');
 
 function edgeOfBall(T) {
 	/* 用 __TTN__.ballAt() 反算球到四边的距离，再取最小 */
@@ -1809,7 +1831,10 @@ function nearestEdgeOf(T) {
 	const name = min === d.left ? 'left' : min === d.right ? 'right' : min === d.top ? 'top' : 'bottom';
 	return { name: name, dist: min, d: d };
 }
-/* ---- 回归 1：hide-glides-to-nearest-edge（落点 = 最近边缘 ±1px，四边各验一次） ---- */
+/* ---- 回归 1（两态）：hide-glides-to-nearest-edge ----
+ * 开关打开时：仍滑到最近边缘（代码没坏，随时可恢复）。
+ * 开关默认关闭时：坐标严格不变（用户要的"原地消失出现"）。
+ * 反例：让 finishEdgeGlide() 在关闭时仍写坐标 → 下面"关闭态"用例变红。 */
 T.hudState.hidden = false; T.hudState.ball = true; T.hudState.ballHidden = false; T.hudState.ballHiddenFromPanel = false;
 T.setHud(true); T._finishHudAnim();
 const edgeCases = [
@@ -1818,55 +1843,100 @@ const edgeCases = [
 	{ name: 'top', x: 600, y: 40 },
 	{ name: 'bottom', x: 600, y: 740 }
 ];
-const edgeResults = [];
+function resetVisible(T2) {
+	T2.hudState.ballHidden = false; T2.hudState.ball = true;
+	T2._startBallShow(); T2._ballVisFinishGrow(); T2._ballVisFinishShow();
+}
+/* ---- 开关：默认 false、可写、不写盘 ---- */
+ok(T.edgeGlide === false,
+	'hide-glides-to-nearest-edge：开关 __TTN__.edgeGlide 默认 false（不写盘）', String(T.edgeGlide));
+T.edgeGlide = true;
+ok(T.edgeGlide === true && T.ballVis.edgeGlide === true,
+	'hide-glides-to-nearest-edge：__TTN__.edgeGlide = true 可写、与 ballVis.edgeGlide 同步',
+	JSON.stringify({ api: T.edgeGlide, tune: T.ballVis.edgeGlide }));
+const edgeResultsOn = [];
 for (const cs of edgeCases) {
 	T.hudState.x = cs.x; T.hudState.y = cs.y;
 	const want = nearestEdgeOf(T);
 	T._startBallHide(0);                 // 沙盒无 animate → 立刻 ballVisFinalHidden()
 	const got = nearestEdgeOf(T);
-	edgeResults.push({
+	edgeResultsOn.push({
 		name: cs.name, wantEdge: want.name, dist: Math.round(want.dist * 10) / 10,
 		after: { x: Math.round(T.hudState.x * 10) / 10, y: Math.round(T.hudState.y * 10) / 10 },
 		edgeDist: Math.round(got.dist * 10) / 10, edge: got.name
 	});
-	T.hudState.ballHidden = false; T.hudState.ball = true; T._startBallShow(); T._ballVisFinishGrow(); T._ballVisFinishShow();
+	resetVisible(T);
 }
-ok(edgeResults.every(r => r.wantEdge === r.name && Math.abs(r.edgeDist - 8) <= 1),
-	'hide-glides-to-nearest-edge：隐藏后球落在"最近的那条边"、到边 8px±1（四边各一次）',
-	JSON.stringify(edgeResults));
-ok(edgeResults.every(r => r.wantEdge === 'left' ? Math.abs(r.after.y - 400) <= 1
-	: r.wantEdge === 'right' ? Math.abs(r.after.y - 400) <= 1
-		: Math.abs(r.after.x - 600) <= 1),
-	'hide-glides-to-nearest-edge：只动一条轴，另一轴坐标严格保持不变（左右→y 不变；上下→x 不变）',
-	JSON.stringify(edgeResults.map(r => r.after)));
-/* 落点必须写盘（刷新/重载后还停在边缘） */
+ok(edgeResultsOn.every(r => r.wantEdge === r.name && Math.abs(r.edgeDist - 8) <= 1),
+	'hide-glides-to-nearest-edge【开关开】：隐藏后球落在"最近的那条边"、到边 8px±1（四边各一次）',
+	JSON.stringify(edgeResultsOn));
+ok(edgeResultsOn.every(r => r.wantEdge === 'left' || r.wantEdge === 'right'
+		? Math.abs(r.after.y - 400) <= 1 : Math.abs(r.after.x - 600) <= 1),
+	'hide-glides-to-nearest-edge【开关开】：只动一条轴，另一轴坐标严格保持不变',
+	JSON.stringify(edgeResultsOn.map(r => r.after)));
+/* 落点必须写盘（开关打开时） */
 {
 	T.hudState.x = 600; T.hudState.y = 740;
 	T._startBallHide(0);
 	const raw = sandbox.localStorage.getItem('ttn.hud.v4') || '';
 	const saved = JSON.parse(raw);
 	ok(Math.abs(saved.y - T.hudState.y) < 0.51 && Math.abs(saved.x - T.hudState.x) < 0.51,
-		'hide-glides-to-nearest-edge：新坐标写进 ttn.hud.v4（和 x/y/ball 同一个存档）',
+		'hide-glides-to-nearest-edge【开关开】：新坐标写进 ttn.hud.v4（和 x/y/ball 同一个存档）',
 		JSON.stringify({ saved: saved, live: { x: T.hudState.x, y: T.hudState.y } }));
-	T.hudState.ballHidden = false; T.hudState.ball = true; T._startBallShow(); T._ballVisFinishShow();
+	resetVisible(T);
 }
-/* 已经在边缘（<8px）→ 跳过滑行，别"抖一下" */
+/* 已经贴边（<8px）→ 跳过滑行（开关打开时才验） */
 {
-	T.hudState.x = 21; T.hudState.y = 400;         // 左边缘：球 left = 8
+	T.hudState.x = 21; T.hudState.y = 400;
 	const glide = T._edgeGlide;
 	glide.skipped = '';
 	const started = T._startEdgeGlide();
 	ok(started === false && glide.skipped === 'already-at-edge' && glide.active === false,
-		'hide-glides-to-nearest-edge：球已经贴边（<8px）→ 跳过滑行（不白抖一下）',
+		'hide-glides-to-nearest-edge【开关开】：球已经贴边（<8px）→ 跳过滑行（不白抖一下）',
 		JSON.stringify({ started: started, skipped: glide.skipped, active: glide.active, x: T.hudState.x }));
 }
-/* 时长：跟着隐藏动画走，必须落在 420~600ms 且短于隐藏动画总时长（同拍推进而不是串行等它播完） */
+/* 时长：跟着隐藏动画走，必须落在 420~600ms 且短于隐藏动画总时长（开关打开时才验） */
 {
 	const dur = T._edgeGlideDur();
 	const hideTotal = T._ballVisDur(430) + T._ballVisDur(220);
 	ok(dur >= 420 && dur <= 600 && dur < hideTotal,
-		'hide-glides-to-nearest-edge：滑行时长在 420~600ms 且短于隐藏动画（' + hideTotal + 'ms）→ 落点不拖到最后',
+		'hide-glides-to-nearest-edge【开关开】：滑行时长在 420~600ms 且短于隐藏动画（' + hideTotal + 'ms）',
 		JSON.stringify({ glide: dur, hideTotal: hideTotal }));
+}
+/* ---- 开关关闭（默认态）：坐标严格不变、不写盘、不写 translate 通道 ---- */
+T.edgeGlide = false;
+const offResults = [];
+for (const cs of edgeCases) {
+	T.hudState.x = cs.x; T.hudState.y = cs.y;
+	const before = { x: T.hudState.x, y: T.hudState.y };
+	const g0 = T._edgeGlide;
+	g0.skipped = '';
+	T._startBallHide(0);
+	offResults.push({
+		name: cs.name, before: before, after: { x: T.hudState.x, y: T.hudState.y },
+		skipped: g0.skipped, active: g0.active, tx: g0.tx, ty: g0.ty,
+		split: T._ballPose.split
+	});
+	resetVisible(T);
+}
+ok(offResults.every(r => r.after.x === r.before.x && r.after.y === r.before.y),
+	'hide-glides-to-nearest-edge【开关默认关】：按 G 原地消失，x/y 严格不变（四边各一次）',
+	JSON.stringify(offResults));
+ok(offResults.every(r => r.skipped === 'disabled' && r.active === false && r.tx == null && r.ty == null && r.split === false),
+	'hide-glides-to-nearest-edge【开关默认关】：startEdgeGlide/finishEdgeGlide 只做无副作用收口（不设目标、不写 translate 通道）',
+	JSON.stringify(offResults.map(r => ({ skipped: r.skipped, active: r.active, tx: r.tx, ty: r.ty, split: r.split }))));
+{
+	T.hudState.x = 600; T.hudState.y = 400;
+	T._startBallHide(0);
+	const raw = sandbox.localStorage.getItem('ttn.hud.v4') || '';
+	const saved = JSON.parse(raw);
+	ok(Math.abs(saved.x - 600) < 0.51 && Math.abs(saved.y - 400) < 0.51,
+		'hide-glides-to-nearest-edge【开关默认关】：存档里坐标仍是原地（没有偷偷落盘到边缘）',
+		JSON.stringify(saved));
+	ok(T._reveal.armed === true && Math.abs(T._reveal.cx - (T.ballAt().x + T.hudCache.BALL / 2)) <= 1,
+		'hide-glides-to-nearest-edge【开关默认关】：热区中心 = 球消失位置（原地），phase/armRevealZone 照常',
+		JSON.stringify({ armed: T._reveal.armed, cx: T._reveal.cx, cy: T._reveal.cy, ball: T.ballAt() }));
+	resetVisible(T);
 }
 /* ---- 回归 2：reveal-on-dwell（热区停留 → 原位显现；中途移开 → 不出现） ---- */
 T.hudState.hidden = false; T.hudState.ball = true; T.hudState.ballHidden = false; T.hudState.ballHiddenFromPanel = false;
@@ -1903,11 +1973,33 @@ ok(!!dwellTo && T._reveal.reveals === revealsBefore + 1 &&
 	T.hudState.ballHidden === false && !!gBall && gBall.style.display === 'flex' && T._reveal.armed === false,
 	'reveal-on-dwell：热区内停留 ' + (dwellTo ? dwellTo.ms : '?') + 'ms → 球显现（ballHidden=false、display=flex、走的是出现路径）',
 	JSON.stringify({ ms: dwellTo && dwellTo.ms, reveals: T._reveal.reveals, hidden: T.hudState.ballHidden, display: gBall && gBall.style.display, armed: T._reveal.armed }));
-/* ---- 回归 5：reveal-keeps-edge-position（唤回后就停在边缘，不回到隐藏前的位置） ---- */
+/* ---- 回归 5：reveal-keeps-edge-position（两态） ----
+ * 开关默认关：唤回后坐标 = 消失位置（原地），不回到"隐藏前"以外的任何地方；
+ * 开关打开时：唤回后坐标 = 边缘坐标，不回到隐藏前的位置。 */
 ok(Math.abs(T.hudState.x - hidX) <= 1 && Math.abs(T.hudState.y - hidY) <= 1 &&
-	Math.abs(T.hudState.y - 400) > 50,
-	'reveal-keeps-edge-position：唤回后坐标 = 边缘坐标，**不**回到隐藏前的位置（隐藏前 y=400）',
-	JSON.stringify({ now: { x: Math.round(T.hudState.x), y: Math.round(T.hudState.y) }, edge: { x: hidX, y: hidY }, before: { x: 600, y: 400 } }));
+	Math.abs(T.hudState.x - 600) <= 1 && Math.abs(T.hudState.y - 400) <= 1,
+	'reveal-keeps-edge-position【开关默认关】：悬停唤回后坐标 = 消失位置（原地 y=400），无边缘滑行',
+	JSON.stringify({ now: { x: Math.round(T.hudState.x), y: Math.round(T.hudState.y) }, at: { x: hidX, y: hidY }, before: { x: 600, y: 400 } }));
+{
+	/* 开关打开再跑一次：仍然停在边缘（保证代码没坏，随时可恢复） */
+	T.edgeGlide = true;
+	T.hudState.hidden = false; T.hudState.ball = true; T.hudState.ballHidden = false; T.hudState.ballHiddenFromPanel = false;
+	T.setHud(true); T._finishHudAnim();
+	T.hudState.x = 600; T.hudState.y = 400;
+	T._startBallHide(0);
+	const ex = T.hudState.x, ey = T.hudState.y;
+	T._revealMove(T._reveal.cx, T._reveal.cy);
+	const dt = timeouts.filter(t => t.ms === 600);
+	if (dt.length) dt[dt.length - 1].fn();
+	ok(Math.abs(T.hudState.x - ex) <= 1 && Math.abs(T.hudState.y - ey) <= 1 && Math.abs(T.hudState.y - 400) > 50,
+		'reveal-keeps-edge-position【开关开】：唤回后坐标仍是边缘坐标，不回到隐藏前的位置',
+		JSON.stringify({ now: { x: T.hudState.x, y: T.hudState.y }, edge: { x: ex, y: ey }, before: { x: 600, y: 400 } }));
+	T.edgeGlide = false;
+	T._revealDisarm('test-end');
+	resetVisible(T);
+	T.hudState.hidden = false; T.hudState.ball = true; T.hudState.ballHidden = false; T.hudState.ballHiddenFromPanel = false;
+	T.setHud(true); T._finishHudAnim();
+}
 /* ---- 回归 3：no-reveal-when-hud-hidden（整块 HUD 关着时不唤回） ---- */
 T.hudState.hidden = false; T.hudState.ball = true; T.hudState.ballHidden = false; T.hudState.ballHiddenFromPanel = false;
 T.setHud(true); T._finishHudAnim();
@@ -1972,6 +2064,219 @@ T.hudState.ballHidden = false; T.hudState.ball = true; T._startBallShow(); T._ba
 T.hudState.x = 8; T.hudState.y = 8; T.hudState.ball = false; T.hudState.ballHidden = false; T.hudState.ballHiddenFromPanel = false; T.hudState.hidden = false;
 T._revealDisarm('test-end');
 sandbox.localStorage.removeItem('ttn.hud.v4');
+
+/* ================================================================
+ * [0.7.2 合并版] 消失位置的点击 / 拖动交互 + g-during-showing-glow-no-flash
+ *
+ * 沙盒里球 display:none、没有 WAAPI，但状态机/事件通道是同一份代码：
+ * 用全局事件总线（window/document 捕获的替身）喂 pointerdown/move/up，
+ * 断言"立即显现 + 展开面板 / 球态跟手 / 写盘 / 无残留"。
+ * ================================================================ */
+console.log('\n[19] 消失位置点击/拖动 + showing-glow 反向无闪（0.7.2 合并版）');
+
+/* 迷你 DOM 的事件总线替身：window/document 捕获监听都汇到 globalListeners */
+function feedGlobal(type, x, y, pid, extra) {
+	const ev = Object.assign({ type: type, clientX: x, clientY: y,
+		pointerId: (pid == null ? 301 : pid), button: 0, buttons: type === 'pointerup' ? 0 : 1,
+		target: null, preventDefault() {}, stopPropagation() {} }, extra || {});
+	globalFire(type, ev);
+	return ev;
+}
+function feedElement(el, type, x, y, pid) {
+	const ev = { type: type, clientX: x, clientY: y, pointerId: (pid == null ? 301 : pid),
+		button: 0, buttons: type === 'pointerup' ? 0 : 1, preventDefault() {}, stopPropagation() {} };
+	ev.target = el;
+	el.fire(type, ev);           // 元素级 + 全局冒泡链
+	return ev;
+}
+function primeHidden(T2, x, y) {
+	T2.edgeGlide = false;         // 本组交互一律用"原地"态
+	T2.hudState.hidden = false; T2.hudState.ball = true;
+	T2.hudState.ballHidden = false; T2.hudState.ballHiddenFromPanel = false;
+	T2.setHud(true); T2._finishHudAnim();
+	T2.hudState.x = x; T2.hudState.y = y;
+	T2._startBallHide(0);
+	T2._ballVisFinishGlow(); T2._ballVisFinishShrink();
+	T2._ballVis.phase = 'idle';
+	return { cx: T2._reveal.cx, cy: T2._reveal.cy, x: x, y: y };
+}
+function clearVisible(T2) {
+	T2._revealDisarm('test-end');
+	T2.hudState.hidden = false; T2.hudState.ballHidden = false;
+	T2.hudState.ballHiddenFromPanel = false; T2.hudState.ball = true;
+	T2._startBallShow(); T2._ballVisFinishGrow(); T2._ballVisFinishShow();
+}
+const uiRoot = findEl(sandbox.document.documentElement, 'ttn-root');
+const uiBall = findEl(sandbox.document.documentElement, 'ttn-ball');
+ok(!!uiRoot && !!uiBall, '交互测试前置：面板 / 悬浮球节点都在', JSON.stringify({ root: !!uiRoot, ball: !!uiBall }));
+
+/* ---- 1) click-vanished-spot-opens-panel：按下+松开位移 0 → 立即显现 + 展开面板 ---- */
+{
+	const c = primeHidden(T, 600, 400);
+	ok(T._reveal.armed === true && T.edgeGlide === false,
+		'click-vanished-spot-opens-panel：前置态 = 球隐藏 + 热区已建 + 滑行默认关闭',
+		JSON.stringify({ armed: T._reveal.armed, edgeGlide: T.edgeGlide }));
+	const clicks0 = T._reveal.clicks;
+	feedElement(uiBall, 'pointerdown', c.cx, c.cy, 311);
+	const armedPress = !!T._reveal.press;
+	const dwellTimerAfterDown = !!T._reveal.timer;
+	feedGlobal('pointerup', c.cx, c.cy, 311);
+	const raw = sandbox.localStorage.getItem('ttn.hud.v4') || '';
+	const saved = raw ? JSON.parse(raw) : {};
+	ok(armedPress === true && dwellTimerAfterDown === false,
+		'click-vanished-spot-opens-panel：热区按下立刻 cancelRevealTimer（不走 600ms dwell）',
+		JSON.stringify({ press: armedPress, timer: dwellTimerAfterDown }));
+	ok(T._reveal.clicks === clicks0 + 1 && T.hudState.ball === false && T.hudState.ballHidden === false &&
+		T._reveal.armed === false && T._reveal.press === null,
+		'click-vanished-spot-opens-panel：松开即展开面板（ball=false、ballHidden=false、热区与计时器已清）',
+		JSON.stringify({ clicks: T._reveal.clicks, ball: T.hudState.ball, hidden: T.hudState.ballHidden, armed: T._reveal.armed }));
+	ok(uiRoot && uiRoot.style.display === 'block' && uiBall && uiBall.style.display === 'none',
+		'click-vanished-spot-opens-panel：面板 display=block 可见、球已收起（状态与 DOM 自洽）',
+		JSON.stringify({ root: uiRoot && uiRoot.style.display, ball: uiBall && uiBall.style.display }));
+	ok(saved.ball === false && saved.ballHidden === false,
+		'click-vanished-spot-opens-panel：面板展开态写进 ttn.hud.v4（状态自洽 + 写盘）',
+		JSON.stringify(saved));
+	ok(T._ballVis.phase === 'idle' && !T._ballVis.timer && (T._ballVis.anims || []).length === 0,
+		'click-vanished-spot-opens-panel：原子显现（phase idle、无残留动画/定时器）',
+		JSON.stringify({ phase: T._ballVis.phase, anims: (T._ballVis.anims || []).length }));
+	clearVisible(T);
+}
+/* ---- 2) drag-vanished-spot-moves-ball：按下 → 移动 60/40 → 球出现且跟手 ---- */
+{
+	const c = primeHidden(T, 600, 400);
+	const drags0 = T._reveal.drags;
+	feedElement(uiBall, 'pointerdown', c.cx, c.cy, 312);
+	const pressOk = !!T._reveal.press && T._reveal.press.dragging === false;
+	feedGlobal('pointermove', c.cx + 60, c.cy + 40, 312);
+	const during = { x: T.hudState.x, y: T.hudState.y, ball: T.hudState.ball,
+		ballHidden: T.hudState.ballHidden, armed: T._reveal.armed, drags: T._reveal.drags };
+	feedGlobal('pointerup', c.cx + 60, c.cy + 40, 312);
+	const after = { x: T.hudState.x, y: T.hudState.y, saved: JSON.parse(sandbox.localStorage.getItem('ttn.hud.v4') || '{}') };
+	ok(pressOk === true, 'drag-vanished-spot-moves-ball：热区内按下（≤4px 未动时不误判成拖动）', String(pressOk));
+	ok(during.ball === true && during.ballHidden === false && during.armed === false && during.drags === drags0 + 1,
+		'drag-vanished-spot-moves-ball：移动 >4px 立即显现（球态）+ 立刻 disarmRevealZone',
+		JSON.stringify(during));
+	ok(during.x - 600 >= 40 && during.y - 400 >= 15,
+		'drag-vanished-spot-moves-ball：球跟手位移 ≥40/15px（实测 ' + Math.round(during.x - 600) + '/' + Math.round(during.y - 400) + '）',
+		JSON.stringify(during));
+	ok(Math.abs(after.x - during.x) < 0.51 && Math.abs(after.y - during.y) < 0.51 &&
+		Math.abs(after.saved.x - during.x) < 0.51 && Math.abs(after.saved.y - during.y) < 0.51,
+		'drag-vanished-spot-moves-ball：松手保存（坐标落盘 ttn.hud.v4）',
+		JSON.stringify(after));
+	ok(!uiBall.__ttnDragging && !uiBall.classList.contains('ttn-drag') &&
+		!uiRoot.classList.contains('ttn-drag') && T._reveal.press === null,
+		'drag-vanished-spot-moves-ball：无 .ttn-drag / __ttnDragging / press 残留',
+		JSON.stringify({ dragging: !!uiBall.__ttnDragging, cls: uiBall.classList.contains('ttn-drag'), press: T._reveal.press }));
+	clearVisible(T);
+}
+/* ---- 3) reveal-click-vs-dwell：400ms 松手仍算点击；纯悬停 600ms 只出现球不展开面板 ---- */
+{
+	/* 3a：按下后"等 400ms"再松手（推进虚拟时钟），仍算点击 */
+	const c = primeHidden(T, 500, 300);
+	clock += 400;
+	feedElement(uiBall, 'pointerdown', c.cx, c.cy, 313);
+	const dwellFired = timeouts.some(t => t.ms === 600);
+	clock += 400;
+	feedGlobal('pointerup', c.cx, c.cy, 313);
+	ok(T._reveal.clicks >= 1 && T.hudState.ball === false && T.hudState.ballHidden === false &&
+		T._reveal.armed === false,
+		'reveal-click-vs-dwell：400ms 就松手的点击仍算点击（展开面板），不误走 600ms dwell',
+		JSON.stringify({ clicks: T._reveal.clicks, ball: T.hudState.ball, armed: T._reveal.armed, dwellFired: dwellFired }));
+	clearVisible(T);
+	/* 3b：纯悬停 → 只出现球，不展开面板（保留原行为） */
+	const c2 = primeHidden(T, 500, 300);
+	T._revealMove(c2.cx, c2.cy);
+	const timer0 = !!T._reveal.timer;
+	const dwellTos = timeouts.filter(t => t.ms === 600);
+	const dwellTo = dwellTos[dwellTos.length - 1];
+	if (dwellTo) dwellTo.fn();
+	ok(timer0 === true && !!dwellTo && T.hudState.ball === true && T.hudState.ballHidden === false &&
+		T._reveal.armed === false &&
+		uiBall.style.display !== 'none' && uiRoot.style.display === 'none',
+		'reveal-click-vs-dwell：纯悬停 600ms 只出现球（ball=true、display 可见）、不展开面板（面板 none）',
+		JSON.stringify({ timer0: timer0, dwell: !!dwellTo, ball: T.hudState.ball,
+			ballHidden: T.hudState.ballHidden, armed: T._reveal.armed,
+			ballDisplay: uiBall.style.display, rootDisplay: uiRoot.style.display }));
+	clearVisible(T);
+}
+/* ---- 4) no-reveal-interaction-when-hud-hidden：hidden:true 时点击/拖动都不生效 ---- */
+{
+	const c = primeHidden(T, 600, 400);
+	T.setHudHidden(true);                  // 整块 HUD 关掉
+	T._revealArm();                         // 手动重建热区（模拟"隐藏球之后再关 HUD"）
+	const clicks0 = T._reveal.clicks, drags0 = T._reveal.drags;
+	const x0 = T.hudState.x, y0 = T.hudState.y;
+	feedElement(uiBall, 'pointerdown', T._reveal.cx, T._reveal.cy, 314);
+	feedGlobal('pointerup', T._reveal.cx, T._reveal.cy, 314);
+	feedElement(uiBall, 'pointerdown', T._reveal.cx, T._reveal.cy, 315);
+	feedGlobal('pointermove', T._reveal.cx + 60, T._reveal.cy + 40, 315);
+	feedGlobal('pointerup', T._reveal.cx + 60, T._reveal.cy + 40, 315);
+	ok(T._reveal.clicks === clicks0 && T._reveal.drags === drags0 &&
+		T.hudState.ballHidden === true && T.hudState.hidden === true &&
+		T.hudState.x === x0 && T.hudState.y === y0 && uiBall.style.display === 'none' &&
+		T._reveal.press === null,
+		'no-reveal-interaction-when-hud-hidden：hidden:true 时点击/拖动热区都不生效（球仍隐藏、坐标不变）',
+		JSON.stringify({ clicks: T._reveal.clicks - clicks0, drags: T._reveal.drags - drags0,
+			ballHidden: T.hudState.ballHidden, hidden: T.hudState.hidden,
+			dx: T.hudState.x - x0, dy: T.hudState.y - y0, display: uiBall.style.display }));
+	T.setHudHidden(false);
+	clearVisible(T);
+}
+/* ---- 5) g-during-showing-glow-no-flash：反向从 live 值接续（沙盒验源码 + 状态机） ---- */
+{
+	/* 沙盒无 WAAPI，用真实浏览器 _ui_harness.js 钉 99% 逐项证"无硬切"；
+	 * 这里验结构：ballLivePose() 存在、反向函数先读 live 再 cancel、.ttn-ballvis 不被提前摘掉。 */
+	const src = code;
+	ok(/function ballLivePose\(/.test(src) && /function ballWritePoseInline\(/.test(src),
+		'g-during-showing-glow-no-flash：源码含实时姿势快照/内联同步助手（修前没有，是闪一下的真因）');
+	const rev = src.slice(src.indexOf('function reverseBallVisToHide()'), src.indexOf('function toggleBallHidden()'));
+	ok(rev.indexOf('const live = ballVisLive();') < rev.indexOf('settleSplitPose()') &&
+		rev.indexOf('const pose = ballLivePose();') < rev.indexOf('ballVisCancelKeepClass()') &&
+		rev.indexOf('ballWritePoseInline(') > rev.indexOf('ballVisCancelKeepClass()'),
+		'g-during-showing-glow-no-flash：反向严格"先快照 live（含 transform/opacity）→ 再 cancel → 再钉内联"',
+		JSON.stringify({ live: rev.indexOf('const live = ballVisLive();'), pose: rev.indexOf('const pose = ballLivePose();'),
+			cancel: rev.indexOf('ballVisCancelKeepClass()'), write: rev.indexOf('ballWritePoseInline(') }));
+	ok(/ballVisCancelKeepClass\(\);\s*\/\/ 整段反向期间 \.ttn-ballvis 保持有效/.test(rev),
+		'g-during-showing-glow-no-flash：整段反向期间 .ttn-ballvis（transition:none）保持有效');
+	ok(/\{ transform: fromT, filter: fromF, opacity: pose\.opacity \}/.test(rev) &&
+		/\{ transform: ballVisPose\(0\), filter: BALLVIS\.DIM_FINAL, opacity: 0 \}/.test(rev),
+		'g-during-showing-glow-no-flash：showing-grow 反向的起点=实时姿势、终点仍是 hiding-shrink 设计值');
+	ok(/prev === 'showing-glow'/.test(rev) &&
+		/hiding-glow/.test(rev) && /BALLVIS\.DIM_MID/.test(rev),
+		'g-during-showing-glow-no-flash：showing-glow 反向走 hiding-glow（filter live→DIM_MID），终点设计值不变');
+	/* 状态机实测：showing-glow 阶段按 G 只切到 hiding-glow，不出现显示态残留 */
+	T.hudState.hidden = false; T.hudState.ball = true; T.hudState.ballHidden = false; T.hudState.ballHiddenFromPanel = false;
+	T.setHud(true); T._finishHudAnim();
+	T._startBallHide(0);
+	T._startBallShow();
+	/* 沙盒无 WAAPI：startBallShow 会一步落到 idle，这里把阶段钉成 showing-glow，
+	 * 让 toggleBallHidden() 真的走 reverseBallVisToHide() 的 showing-glow 分支。 */
+	T._ballVis.phase = 'showing-glow';
+	const wasShowing = T._ballVis.phase === 'showing-glow';
+	T.toggleBallHidden();                // 反向
+	ok(wasShowing && (T._ballVis.phase === 'hiding-glow' || T._ballVis.phase === 'idle') &&
+		T.hudState.ballHidden === true,
+		'g-during-showing-glow-no-flash：showing-glow 途中按 G → hiding-glow（反向状态机自洽）',
+		JSON.stringify({ was: wasShowing, now: T._ballVis.phase, ballHidden: T.hudState.ballHidden }));
+	clearVisible(T);
+}
+/* ---- 6) 版本号 / CHANGELOG / 双通道事件通道的结构断言 ---- */
+{
+	const src = code;
+	ok(/@version\s+0\.7\.2/.test(src) && /const VERSION = '0\.7\.2';/.test(src) && !/0\.7\.3/.test(src),
+		'版本号退回 0.7.2：@version / VERSION 一致，源码内无 0.7.3 字样',
+		JSON.stringify({ v: (/\@version\s+([\d.]+)/.exec(src) || [])[1], c: (src.match(/0\.7\.3/g) || []).length }));
+	ok(/\t\['0\.7\.2',/.test(src) && !/\t\['0\.7\.3',/.test(src),
+		'CHANGELOG：0.7.3 整条已删、要点合并进 0.7.2 那一条');
+	ok(/get edgeGlide\(\)/.test(src) && /set edgeGlide\(on\)/.test(src) &&
+		/ballVisTune = \{ slow: 1, edgeGlide: false \}/.test(src),
+		'滑行开关：__TTN__.edgeGlide 可读写、默认 false、不写盘');
+	ok(/\[window, document\]\.forEach\(function \(target\)/.test(src) &&
+		/downTypes = \['pointerdown', 'mousedown'\]/.test(src),
+		'事件通道：window+document 捕获阶段 + pointerdown/mousedown 双通道（球 display:none 也收得到）');
+	ok(/revealPointerKey\(ev\)/.test(src) && /cancelRevealTimer\(\);\s*\/\/ 点击\/拖动优先/.test(src),
+		'事件通道：按 pointerId 去重、点击/拖动先 cancelRevealTimer（与 600ms dwell 互斥）');
+}
 
 /* ================================================================
  * [新增 0.7.1] 与 TankTrouble Color Lab 扩展的兼容性回归

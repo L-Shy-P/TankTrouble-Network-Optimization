@@ -2874,7 +2874,7 @@ step(function () {
 	}
 	pressL(); snapshot('ctrlL-hide');
 	pressL(); snapshot('ctrlL-show');
-	/* 0.7.2 起规则变了（0.7.3 沿用）：Ctrl+Shift+L 把整块 HUD 打开时必须解除「只藏球」，
+	/* 0.7.2 起规则（本版沿用）：Ctrl+Shift+L 把整块 HUD 打开时必须解除「只藏球」，
 	 * 否则"显示了但屏幕上什么都没有"= 用户以为脚本坏了。所以 hidden 阶段要求保持隐藏，
 	 * ctrlL-show 之后要求球**必须**回来 —— 拆成两条断言，覆盖没有减少。 */
 	var hiddenOk = checks.slice(0, 3).every(function (c) { return c.display === 'none' && c.hidden === true && c.phase === 'idle'; });
@@ -3703,18 +3703,12 @@ step(function () {
 });
 
 /* ================================================================
- * 0.7.3：隐藏时滑到最近边缘 + 悬停唤回（真浏览器里钉时间验）
+ * 0.7.2 合并版：滑行开关两态 + 悬停唤回 + showing-glow 无闪 + 消失位置点击/拖动
  *
- * 时间线（每步间隔 380ms，滑行 ≈488ms、隐藏动画 650ms）：
- *   E1 起跑      —— G 一按，滑行与 hiding-glow 同拍开始（并行，不串行）
- *   E2 飞行中    —— ≈380ms：隐藏动画还没结束，坐标/DOM 已经在走（不是结束后才跳）
- *   E3 落地      —— ≈760ms：球在最近边缘 ±1px、display:none、热区已建立
- *   E4 进热区    —— 指针进热区开始计时
- *   E5 380ms     —— 停留不够 600ms：还不出现
- *   E6 760ms     —— 停留够 → 原位显现（走出现动画）
- *   E7 收口      —— 坐标仍是边缘（不回到隐藏前的位置）
- *   E8/E9        —— hudState.hidden=true 时停留不唤回
- *   E10          —— hidden+ballHidden 双开时按 G 必须救回来（0.7.2 的 bug）
+ * 用户："现在暂时关闭丝滑移动功能，按 G 就原地消失出现"；
+ *      "显示球的动画过程中，在发光阶段按G会导致球闪一下"；
+ *      "鼠标点击消失位置会让它立即出现并展开面板，拖动消失位置也可以立即出现并被拖动"。
+ * 每步间隔 380ms，滑行打开时 ≈488ms / 隐藏 650ms；关闭时坐标严格不变。
  * ================================================================ */
 var EDGE_E = window.__EDGE__ = {};
 function edgeDists(T) {
@@ -3729,121 +3723,184 @@ function pointerMoveTo(x, y) {
 		clientX: x, clientY: y, pointerId: 1, bubbles: true, cancelable: true
 	}));
 }
+function gForceHiddenQuick(T) {
+	gForceVisible(T);
+	T._startBallHide(0);
+	T._ballVisFinishGlow(); T._ballVisFinishShrink();
+}
+function pev(type, x, y, pid, target, extra) {
+	var o = Object.assign({ bubbles: true, cancelable: true, clientX: x, clientY: y,
+		pointerId: (pid == null ? 401 : pid), button: 0,
+		buttons: type === 'pointerup' || type === 'mouseup' ? 0 : 1 }, extra || {});
+	var ev = new PointerEvent(type, o);
+	(target || window).dispatchEvent(ev);
+	return ev;
+}
+function snapBall() {
+	var b = gBall(), cs = getComputedStyle(b), rows = [];
+	gRows().forEach(function (e) { rows.push(getComputedStyle(e).opacity); });
+	return { transform: cs.transform, opacity: cs.opacity, filter: cs.filter, boxShadow: cs.boxShadow,
+		halo: getComputedStyle(b.querySelector('.halo')).opacity,
+		glow: getComputedStyle(b.querySelector('.hover-glow')).opacity,
+		rows: rows, cls: b.classList.contains('ttn-ballvis'),
+		phase: window.__TTN__._ballVis.phase, display: cs.display };
+}
+function pinGlowOnly(r) {
+	var b = gBall(), list = [b, b.querySelector('.halo'), b.querySelector('.hover-glow')];
+	gRows().forEach(function (e) { list.push(e); });
+	list.forEach(function (e) {
+		if (!e || !e.getAnimations) return;
+		e.getAnimations().forEach(function (a) {
+			try {
+				var kf = a.effect.getKeyframes();
+				var isGrow = kf.some(function (f) { return f.transform !== undefined; });
+				if (isGrow) return;              // grow 动画已结束，别动它
+				a.pause();
+				var d = parseFloat(a.effect.getTiming().duration) || 180;
+				a.currentTime = d * r;
+			} catch (e) {}
+		});
+	});
+	void b.offsetWidth;
+}
 
+/* ----------------------------------------------------------------
+ * A) 滑行开关两态：默认 false → 严格原地；打开 → 仍滑到最近边
+ * ---------------------------------------------------------------- */
 step(function () {
-	/* E1：起跑 —— 隐藏动画一开始，滑行必须同时在跑（并行）。 */
 	var T = window.__TTN__, ball = gBall();
 	gForceVisible(T);
 	T._revealDisarm('edge-test-start');
 	T.reveal.zone = 56; T.reveal.dwell = 600;
 	T.hudState.x = 600; T.hudState.y = 400;
 	T.refreshHud();
-	EDGE_E.pre = { x: T.hudState.x, y: T.hudState.y };
-	EDGE_E.want = T._nearestEdgeAnchor();
+	EDGE_E.offPre = { x: T.hudState.x, y: T.hudState.y };
+	EDGE_E.offWant = T._nearestEdgeAnchor();
+	EDGE_E.offSwitch = T.edgeGlide;
+	ck('edge-glide-switch-default-off',
+		T.edgeGlide === false && T.ballVis.edgeGlide === false,
+		'开关 __TTN__.edgeGlide 默认 false（不写盘，控制台可写）: ' + JSON.stringify({ api: T.edgeGlide, tune: T.ballVis.edgeGlide }));
+	gKeyPress();
+	EDGE_E.offStart = { phase: T._ballVis.phase, gliding: T._edgeGlide.active,
+		steps: T._edgeGlide.steps, skipped: T._edgeGlide.skipped, split: T._ballPose.split,
+		x: T.hudState.x, y: T.hudState.y };
+	T._ballVisFinishGlow(); T._ballVisFinishShrink();
+	EDGE_E.offLand = { x: T.hudState.x, y: T.hudState.y, split: T._ballPose.split,
+		translate: String(ball.style.translate || ''), armed: T._reveal.armed,
+		zone: { cx: T._reveal.cx, cy: T._reveal.cy },
+		ballC: { x: T.ballAt().x + T.hudCache.BALL / 2, y: T.ballAt().y + T.hudCache.BALL / 2 } };
+	ck('hide-glide-starts-with-animation【开关默认关】',
+		EDGE_E.offStart.phase === 'hiding-glow' && EDGE_E.offStart.gliding === false &&
+		EDGE_E.offStart.steps === 0 && EDGE_E.offStart.skipped === 'disabled' &&
+		EDGE_E.offStart.split === false && EDGE_E.offStart.x === 600 && EDGE_E.offStart.y === 400,
+		'默认关闭：隐藏动画照常起跑，但滑行不启动（skipped=disabled、独立通道不开、坐标不动）: ' + JSON.stringify(EDGE_E.offStart));
+});
+
+step(function () {
+	var T = window.__TTN__, ball = gBall();
+	ck('hide-glides-to-nearest-edge【开关默认关：原地】',
+		EDGE_E.offLand.x === EDGE_E.offPre.x && EDGE_E.offLand.y === EDGE_E.offPre.y &&
+		EDGE_E.offLand.split === false && !EDGE_E.offLand.translate &&
+		T.hudState.ballHidden === true && getComputedStyle(ball).display === 'none',
+		'按 G 原地消失：x/y 严格不变（600/400）、无 translate 残留、球 display:none: ' + JSON.stringify(EDGE_E.offLand));
+	ck('reveal-zone-armed-at-vanished-spot【原地】',
+		EDGE_E.offLand.armed === true &&
+		Math.abs(EDGE_E.offLand.zone.cx - EDGE_E.offLand.ballC.x) <= 1 &&
+		Math.abs(EDGE_E.offLand.zone.cy - EDGE_E.offLand.ballC.y) <= 1 &&
+		Math.abs(EDGE_E.offLand.zone.cx - 620) <= 1 && Math.abs(EDGE_E.offLand.zone.cy - 420) <= 1,
+		'热区中心 = 球消失位置（原地 620/420，不是边缘）: ' + JSON.stringify(EDGE_E.offLand));
+	/* 打开开关再跑一遍：代码没坏，随时可恢复 */
+	T.edgeGlide = true;
+	gForceVisible(T);
+	T.hudState.x = 600; T.hudState.y = 400;
+	EDGE_E.onPre = { x: T.hudState.x, y: T.hudState.y };
+	EDGE_E.onWant = T._nearestEdgeAnchor();
 	EDGE_E.hideTotal = T._ballVisDur(430) + T._ballVisDur(220);
 	EDGE_E.durWant = T._edgeGlideDur();
 	gKeyPress();
-	var b = ball.getBoundingClientRect();
-	var g0 = T._edgeGlide;
+	var g0 = T._edgeGlide, b = ball.getBoundingClientRect();
 	EDGE_E.rect0 = { x: b.left, y: b.top };
-	EDGE_E.start = {
+	EDGE_E.onStart = {
 		phase: T._ballVis.phase, gliding: g0.active, steps: g0.steps, dur: g0.dur,
-		skipped: g0.skipped, split: T._ballPose.split, edge: EDGE_E.want.edge,
-		to: { x: Math.round(EDGE_E.want.x), y: Math.round(EDGE_E.want.y) },
-		travel: Math.round(Math.abs(EDGE_E.want.x - EDGE_E.pre.x) + Math.abs(EDGE_E.want.y - EDGE_E.pre.y)),
+		skipped: g0.skipped, split: T._ballPose.split, edge: EDGE_E.onWant.edge,
+		to: { x: Math.round(EDGE_E.onWant.x), y: Math.round(EDGE_E.onWant.y) },
+		travel: Math.round(Math.abs(EDGE_E.onWant.x - EDGE_E.onPre.x) + Math.abs(EDGE_E.onWant.y - EDGE_E.onPre.y)),
 		hideTotal: EDGE_E.hideTotal
 	};
-	ck('hide-glide-starts-with-animation',
-		EDGE_E.start.phase === 'hiding-glow' && EDGE_E.start.gliding === true &&
-		EDGE_E.start.steps >= 1 && EDGE_E.start.skipped === '' &&
-		EDGE_E.start.split === true && EDGE_E.start.travel > 100,
-		'滑行与隐藏动画**同拍**起跑（此刻 phase=hiding-glow 且位置已挪到独立通道=与缩小并行）: ' +
-		JSON.stringify(EDGE_E.start));
+	ck('hide-glide-starts-with-animation【开关开】',
+		EDGE_E.onStart.phase === 'hiding-glow' && EDGE_E.onStart.gliding === true &&
+		EDGE_E.onStart.steps >= 1 && EDGE_E.onStart.skipped === '' &&
+		EDGE_E.onStart.split === true && EDGE_E.onStart.travel > 100,
+		'开关打开时滑行与隐藏动画**同拍**起跑（代码没坏，随时可恢复）: ' + JSON.stringify(EDGE_E.onStart));
 	ck('hide-glide-duration-fits-hide',
 		g0.dur >= 420 && g0.dur <= 600 && g0.dur < EDGE_E.hideTotal - 40,
-		'滑行时长 ' + g0.dur + 'ms 落在 420~600ms 且短于隐藏动画 ' + EDGE_E.hideTotal + 'ms（落点不拖到动画之后）');
+		'滑行时长 ' + g0.dur + 'ms 落在 420~600ms 且短于隐藏动画 ' + EDGE_E.hideTotal + 'ms');
 });
 
 step(function () {
-	/* E2：飞行中（≈380ms，滑行 488ms / 隐藏 650ms 都还没结束）——
-	 * 钉时间断言：坐标与 DOM 都在动，而且是"一帧一帧走过去"，不是最后跳一下。 */
+	/* E2：飞行中（≈380ms）—— 钉时间验"逐帧推进" */
 	var T = window.__TTN__, ball = gBall(), g0 = T._edgeGlide;
 	var b = ball.getBoundingClientRect();
-	var movedState = Math.abs(T.hudState.x - EDGE_E.pre.x) + Math.abs(T.hudState.y - EDGE_E.pre.y);
+	var movedState = Math.abs(T.hudState.x - EDGE_E.onPre.x) + Math.abs(T.hudState.y - EDGE_E.onPre.y);
 	var movedDom = Math.abs(b.left - EDGE_E.rect0.x) + Math.abs(b.top - EDGE_E.rect0.y);
-	var total = Math.abs(EDGE_E.want.x - EDGE_E.pre.x) + Math.abs(EDGE_E.want.y - EDGE_E.pre.y);
+	var total = EDGE_E.onStart.travel;
 	var duringHide = T._ballVis.phase === 'hiding-glow' || T._ballVis.phase === 'hiding-shrink';
-	var tr = g0.track || [];
-	var dist = function (p) { return Math.abs(p.x - EDGE_E.want.x) + Math.abs(p.y - EDGE_E.want.y); };
-	var mono = tr.length > 1, prev = tr.length ? dist(tr[0]) : 0;
-	for (var i = 1; i < tr.length; i++) {
-		var d = dist(tr[i]);
-		if (d > prev + 0.51) mono = false;
-		prev = d;
-	}
-	EDGE_E.mid = {
-		phase: T._ballVis.phase, gliding: g0.active, steps: g0.steps, track: tr.length,
-		movedState: Math.round(movedState), movedDom: Math.round(movedDom), total: Math.round(total),
-		frac: total ? Math.round(movedState / total * 100) / 100 : 0, mono: mono,
-		first: tr[0] || null, last: tr.length ? tr[tr.length - 1] : null
+	var tr = g0.track || [], dist = function (p) {
+		return Math.abs(p.x - EDGE_E.onWant.x) + Math.abs(p.y - EDGE_E.onWant.y);
 	};
+	var mono = tr.length > 1, prev = tr.length ? dist(tr[0]) : 0;
+	for (var i = 1; i < tr.length; i++) { var d = dist(tr[i]); if (d > prev + 0.51) mono = false; prev = d; }
+	EDGE_E.mid = { phase: T._ballVis.phase, steps: g0.steps, track: tr.length,
+		movedState: Math.round(movedState), movedDom: Math.round(movedDom), total: total, mono: mono };
 	ck('hide-glide-advances-mid-animation',
 		duringHide && movedState > total * 0.5 && movedDom > total * 0.5,
-		'隐藏动画还在播的时候（' + T._ballVis.phase + '）坐标已走 ' + EDGE_E.mid.movedState + '/' +
-		Math.round(total) + 'px、DOM 已走 ' + EDGE_E.mid.movedDom + 'px → 同拍推进，不是结束后才跳');
+		'隐藏动画还在播的时候（' + T._ballVis.phase + '）坐标已走 ' + EDGE_E.mid.movedState + '/' + total + 'px、DOM 已走 ' + EDGE_E.mid.movedDom + 'px');
 	ck('hide-glide-is-smooth-not-a-jump',
 		tr.length >= 10 && mono && EDGE_E.mid.steps === tr.length,
-		'滑行是逐帧插值：采样 ' + tr.length + ' 帧、每帧都在靠近目标（单调）' +
-		JSON.stringify({ first: EDGE_E.mid.first, last: EDGE_E.mid.last, steps: EDGE_E.mid.steps }));
+		'滑行是逐帧插值：采样 ' + tr.length + ' 帧、每帧都在靠近目标（单调）: ' + JSON.stringify(EDGE_E.mid));
 });
 
 step(function () {
-	/* E3：落地 —— 最近边缘 ±1px、display:none、独立位置通道已收回、热区已建立。 */
-	var T = window.__TTN__, ball = gBall(), g0 = T._edgeGlide;
-	var now = edgeDists(T);
-	var want = EDGE_E.want;
-	EDGE_E.land = {
-		edge: now.name, wantEdge: want.edge, min: Math.round(now.min * 10) / 10,
+	/* E3：落地（开关开）→ 边缘 ±1px、热区建立；然后关回默认 */
+	var T = window.__TTN__, ball = gBall(), g0 = T._edgeGlide, now = edgeDists(T);
+	EDGE_E.land = { edge: now.name, wantEdge: EDGE_E.onWant.edge, min: Math.round(now.min * 10) / 10,
 		x: T.hudState.x, y: T.hudState.y, gliding: g0.active, split: T._ballPose.split,
 		translate: String(ball.style.translate || ''), ballHidden: T.hudState.ballHidden,
 		display: getComputedStyle(ball).display, armed: T._reveal.armed,
 		zone: { cx: T._reveal.cx, cy: T._reveal.cy },
-		ballC: { x: now.bp.x + T.hudCache.BALL / 2, y: now.bp.y + T.hudCache.BALL / 2 }
-	};
-	ck('hide-glides-to-nearest-edge',
-		now.name === want.edge && Math.abs(now.min - 8) <= 1 && g0.active === false &&
+		ballC: { x: now.bp.x + T.hudCache.BALL / 2, y: now.bp.y + T.hudCache.BALL / 2 } };
+	ck('hide-glides-to-nearest-edge【开关开】',
+		now.name === EDGE_E.onWant.edge && Math.abs(now.min - 8) <= 1 && g0.active === false &&
 		T._ballPose.split === false && !ball.style.translate &&
 		T.hudState.ballHidden === true && getComputedStyle(ball).display === 'none',
-		'隐藏后球落在最近的那条边（' + now.name + '）且离边 8px±1：' + JSON.stringify(EDGE_E.land));
+		'打开时仍落到最近边且离边 8px±1、独立位置通道收干净: ' + JSON.stringify(EDGE_E.land));
 	ck('reveal-zone-armed-at-vanished-spot',
 		T._reveal.armed === true &&
 		Math.abs(EDGE_E.land.zone.cx - EDGE_E.land.ballC.x) <= 1 &&
 		Math.abs(EDGE_E.land.zone.cy - EDGE_E.land.ballC.y) <= 1,
-		'热区建在"球消失的位置"（中心=球心，56×56）：' + JSON.stringify({ zone: EDGE_E.land.zone, ballC: EDGE_E.land.ballC }));
+		'热区建在"球消失的位置"（中心=球心，56×56）: ' + JSON.stringify({ zone: EDGE_E.land.zone, ballC: EDGE_E.land.ballC }));
+	T.edgeGlide = false;              // 回到默认：后面全部按"原地"验
+	gForceVisible(T);
 });
 
 step(function () {
-	/* E4：指针真的移进热区（document 级 pointermove，被动监听）→ 开始计时，此刻还不显现。 */
+	/* E4：悬停唤回（原地态）—— 保留 600ms dwell + 只出现球 */
 	var T = window.__TTN__;
-	pointerMoveTo(EDGE_E.land.zone.cx, EDGE_E.land.zone.cy);
-	EDGE_E.dwell0 = {
-		timer: !!T._reveal.timer, hovers: T._reveal.hovers, inside: T._reveal.inside,
-		hidden: T.hudState.ballHidden, cancels: T._reveal.cancels
-	};
+	gForceHiddenQuick(T);
+	var before = { x: T.hudState.x, y: T.hudState.y };
+	EDGE_E.dwellZone = { cx: T._reveal.cx, cy: T._reveal.cy };
+	pointerMoveTo(T._reveal.cx, T._reveal.cy);
+	EDGE_E.dwell0 = { timer: !!T._reveal.timer, hovers: T._reveal.hovers, inside: T._reveal.inside,
+		hidden: T.hudState.ballHidden, x: T.hudState.x, y: T.hudState.y, before: before };
 	ck('reveal-on-dwell',
-		EDGE_E.dwell0.timer === true && EDGE_E.dwell0.inside === true &&
-		EDGE_E.dwell0.hidden === true,
+		EDGE_E.dwell0.timer === true && EDGE_E.dwell0.inside === true && EDGE_E.dwell0.hidden === true,
 		'指针进入热区 → 开始计时（还没到 600ms，球保持隐藏）: ' + JSON.stringify(EDGE_E.dwell0));
 });
 
 step(function () {
-	/* E5：≈380ms —— 停留不够（<600ms）：不许出现，计时器还在。 */
 	var T = window.__TTN__, ball = gBall();
-	EDGE_E.dwell1 = {
-		hidden: T.hudState.ballHidden, timer: !!T._reveal.timer,
-		display: getComputedStyle(ball).display, cancels: T._reveal.cancels,
-		reveals: T._reveal.reveals
-	};
+	EDGE_E.dwell1 = { hidden: T.hudState.ballHidden, timer: !!T._reveal.timer,
+		display: getComputedStyle(ball).display, reveals: T._reveal.reveals };
 	ck('reveal-on-dwell',
 		EDGE_E.dwell1.hidden === true && EDGE_E.dwell1.display === 'none' &&
 		EDGE_E.dwell1.timer === true && EDGE_E.dwell1.reveals === 0,
@@ -3851,84 +3908,95 @@ step(function () {
 });
 
 step(function () {
-	/* E6：≈760ms > 600ms —— 停留够了，球在原位显现，而且走的是出现动画（不是瞬时）。 */
 	var T = window.__TTN__, ball = gBall();
-	EDGE_E.reveal = {
-		hidden: T.hudState.ballHidden, armed: T._reveal.armed, reveals: T._reveal.reveals,
-		phase: T._ballVis.phase, display: getComputedStyle(ball).display,
-		growAt: T._ballVis.debug && T._ballVis.debug.growStartedAt,
-		animCount: (T._ballVis.anims || []).length
-	};
+	EDGE_E.reveal = { hidden: T.hudState.ballHidden, armed: T._reveal.armed, reveals: T._reveal.reveals,
+		phase: T._ballVis.phase, display: getComputedStyle(ball).display, ball: T.hudState.ball,
+		x: T.hudState.x, y: T.hudState.y, before: EDGE_E.dwell0.before };
 	ck('reveal-on-dwell',
 		EDGE_E.reveal.hidden === false && EDGE_E.reveal.reveals >= 1 &&
 		EDGE_E.reveal.display !== 'none' && EDGE_E.reveal.armed === false &&
+		EDGE_E.reveal.ball === true &&
 		(EDGE_E.reveal.phase === 'showing-grow' || EDGE_E.reveal.phase === 'showing-glow'),
-		'停留 ≥600ms → 球出现（ballHidden=false、display=' + EDGE_E.reveal.display +
-		'、phase=' + EDGE_E.reveal.phase + ' 走的是出现动画）: ' + JSON.stringify(EDGE_E.reveal));
-	var bp = T.ballAt(), B = T.hudCache.BALL, W = window.innerWidth, H = window.innerHeight;
-	var d = { left: bp.x, right: W - (bp.x + B), top: bp.y, bottom: H - (bp.y + B) };
-	var min = Math.min(d.left, d.right, d.top, d.bottom);
-	ck('reveal-keeps-edge-position',
-		Math.abs(min - 8) <= 1 && Math.abs(T.hudState.x - EDGE_E.land.x) <= 1 &&
-		Math.abs(T.hudState.y - EDGE_E.land.y) <= 1 &&
-		(Math.abs(T.hudState.x - EDGE_E.pre.x) + Math.abs(T.hudState.y - EDGE_E.pre.y)) > 100,
-		'唤回后坐标仍是边缘坐标（不回到隐藏前的位置）: ' +
-		JSON.stringify({ now: { x: T.hudState.x, y: T.hudState.y }, edge: { x: EDGE_E.land.x, y: EDGE_E.land.y }, before: EDGE_E.pre, min: Math.round(min) }));
+		'停留 ≥600ms → 球出现（ballHidden=false、display 可见、ball=true 只出现球、走出现动画）: ' + JSON.stringify(EDGE_E.reveal));
+	ck('reveal-keeps-edge-position【默认原地】',
+		Math.abs(T.hudState.x - EDGE_E.dwell0.before.x) <= 1 && Math.abs(T.hudState.y - EDGE_E.dwell0.before.y) <= 1 &&
+		Math.abs(T._reveal.cx - (T.ballAt().x + T.hudCache.BALL / 2)) <= 1,
+		'唤回后坐标 = 消失位置（原地），没有边缘滑行: ' + JSON.stringify({ now: { x: T.hudState.x, y: T.hudState.y }, before: EDGE_E.dwell0.before }));
 	T._ballVisFinishGrow(); T._ballVisFinishShow();
+	/* 开关打开时：仍停在边缘（保证代码没坏） */
+	T.edgeGlide = true;
+	gForceHiddenQuick(T);
+	var ex = T.hudState.x, ey = T.hudState.y;
+	T._revealBall('dwell');
+	ck('reveal-keeps-edge-position【开关开】',
+		Math.abs(T.hudState.x - ex) <= 1 && Math.abs(T.hudState.y - ey) <= 1 &&
+		Math.abs(T.hudState.x - 600) + Math.abs(T.hudState.y - 400) > 100,
+		'开关打开时唤回后坐标仍是边缘坐标，不回到隐藏前的位置: ' + JSON.stringify({ now: { x: T.hudState.x, y: T.hudState.y }, edge: { x: ex, y: ey } }));
+	T._ballVisFinishGrow(); T._ballVisFinishShow();
+	T.edgeGlide = false;
+	T._revealDisarm('dwell-end');
+	gForceVisible(T);
 });
 
 step(function () {
-	/* E8：整块 HUD 关着时（hudState.hidden=true）停留**不**唤回。 */
+	/* E8/E9：hidden=true 时不唤回（悬停 + 点击 + 拖动都不生效） */
 	var T = window.__TTN__, ball = gBall();
-	gForceVisible(T);
-	gForceHidden(T);                       // 隐藏 + 落到边缘（同步）
-	T.setHudHidden(true);                  // Ctrl+Shift+L 关掉整块 HUD
-	EDGE_E.hudHidden0 = { hidden: T.hudState.hidden, ballHidden: T.hudState.ballHidden, armed: T._reveal.armed };
-	T._revealArm();                        // 手动重建热区（模拟"隐藏球之后再关 HUD"）
+	gForceVisible(T); gForceHiddenQuick(T);
+	T.setHudHidden(true);
+	T._revealArm();
 	var c = { cx: T._reveal.cx, cy: T._reveal.cy };
-	pointerMoveTo(c.cx, c.cy);
-	EDGE_E.hudHidden1 = {
-		armed: T._reveal.armed, timer: !!T._reveal.timer, by: T._reveal.disarmedBy,
+	var clicks0 = T._reveal.clicks, drags0 = T._reveal.drags, x0 = T.hudState.x, y0 = T.hudState.y;
+	pev('pointerdown', c.cx, c.cy, 501); pev('pointerup', c.cx, c.cy, 501);
+	var clickHidden = { clicks: T._reveal.clicks - clicks0, ball: T.hudState.ball,
 		ballHidden: T.hudState.ballHidden, hidden: T.hudState.hidden,
-		display: getComputedStyle(ball).display
-	};
+		rootDisplay: getComputedStyle(gRoot()).display, armed: T._reveal.armed };
+	/* 再验一次悬停守门（重建热区） */
+	T._revealArm();
+	pointerMoveTo(c.cx, c.cy);
+	EDGE_E.hudHidden1 = { armed: T._reveal.armed, timer: !!T._reveal.timer,
+		ballHidden: T.hudState.ballHidden, hidden: T.hudState.hidden, display: getComputedStyle(ball).display };
 	ck('no-reveal-when-hud-hidden',
 		EDGE_E.hudHidden1.armed === false && EDGE_E.hudHidden1.timer === false &&
 		EDGE_E.hudHidden1.ballHidden === true && EDGE_E.hudHidden1.hidden === true,
 		'hudState.hidden=true 时热区直接作废、停留不唤回: ' + JSON.stringify(EDGE_E.hudHidden1));
-});
-
-step(function () {
-	/* E9：≈380ms 之后仍然没有球（没有被热区偷偷叫回来）。 */
-	var T = window.__TTN__, ball = gBall();
-	ck('no-reveal-when-hud-hidden',
+	/* 点击 + 拖动都不生效（点击已在上面验过） */
+	pev('pointerdown', c.cx, c.cy, 502);
+	pev('pointermove', c.cx + 60, c.cy + 40, 502, window);
+	pev('pointerup', c.cx + 60, c.cy + 40, 502, window);
+	/* 反例锚点：hidden:true 时 press 必须为空（撤回守卫 → 会留下 press 并驱动出点击/拖动）。 */
+	var pressAfterHidden = !!T._reveal.press;
+	ck('no-reveal-interaction-when-hud-hidden',
+		clickHidden.clicks === 0 && clickHidden.ballHidden === true && clickHidden.hidden === true &&
+		clickHidden.rootDisplay === 'none' && clickHidden.armed === false &&
+		T._reveal.clicks === clicks0 && T._reveal.drags === drags0 &&
+		pressAfterHidden === false && T._reveal.press === null &&
 		T.hudState.ballHidden === true && T.hudState.hidden === true &&
-		getComputedStyle(ball).display === 'none' && T._reveal.reveals === (EDGE_E.reveal.reveals || 0),
-		'停留超过 600ms 也**不**唤回（整块 HUD 关着）: ' +
-		JSON.stringify({ ballHidden: T.hudState.ballHidden, hidden: T.hudState.hidden, reveals: T._reveal.reveals }));
+		T.hudState.x === x0 && T.hudState.y === y0 && getComputedStyle(ball).display === 'none' &&
+		T._reveal.armed === false,
+		'hidden:true 时点击/拖动热区都不生效（球仍隐藏、坐标不变、clicks/drags 不增）: ' +
+		JSON.stringify({ clickHidden: clickHidden, clicks: T._reveal.clicks - clicks0,
+			drags: T._reveal.drags - drags0,
+			pressAfterHidden: pressAfterHidden, press: !!T._reveal.press,
+			dx: T.hudState.x - x0, dy: T.hudState.y - y0, display: getComputedStyle(ball).display }));
+	/* 保留 hidden:true 给下一步的 G 安全网回归用（E10 前置） */
 });
 
 step(function () {
-	/* E10：0.7.2 的 bug —— hidden + ballHidden 双开时按 G 必须把东西救回来。 */
+	/* E10：0.7.2 的 bug —— hidden + ballHidden 双开时按 G 必须救回来 */
 	var T = window.__TTN__, ball = gBall();
 	var before = { hidden: T.hudState.hidden, ballHidden: T.hudState.ballHidden, ball: T.hudState.ball };
 	var ev = gKeyPress();
-	EDGE_E.gFix = {
-		before: before, prevented: ev.defaultPrevented,
+	EDGE_E.gFix = { before: before, prevented: ev.defaultPrevented,
 		hidden: T.hudState.hidden, ballHidden: T.hudState.ballHidden,
 		phase: T._ballVis.phase, display: getComputedStyle(ball).display,
-		panel: getComputedStyle(gRoot()).display, armed: T._reveal.armed
-	};
+		panel: getComputedStyle(gRoot()).display, armed: T._reveal.armed };
 	ck('g-recovers-when-hud-hidden',
 		before.hidden === true && before.ballHidden === true &&
 		EDGE_E.gFix.hidden === false && EDGE_E.gFix.ballHidden === false &&
 		EDGE_E.gFix.display !== 'none' && EDGE_E.gFix.prevented === false &&
 		(EDGE_E.gFix.phase === 'showing-grow' || EDGE_E.gFix.phase === 'showing-glow' || EDGE_E.gFix.phase === 'idle'),
-		'hidden+ballHidden 同时为真时按 G → hidden 变 false 且球出现（0.7.2 在这里只翻 ballHidden，屏幕一动不动）: ' +
-		JSON.stringify(EDGE_E.gFix));
+		'hidden+ballHidden 同时为真时按 G → hidden 变 false 且球出现: ' + JSON.stringify(EDGE_E.gFix));
 	T._ballVisFinishGrow(); T._ballVisFinishShow();
-	/* 收尾前再验一次：滑行 + 热区唤回之后，球还能正常拖（独立位置通道确实收干净了，
-	 * 没有被叠加两次；applyAnchorNow 也没被残留的 translate 弄歪）。 */
 	var d0 = { x: T.hudState.x, y: T.hudState.y };
 	var rr = ball.getBoundingClientRect();
 	var cx = Math.round(rr.left + rr.width / 2), cy = Math.round(rr.top + rr.height / 2);
@@ -3937,10 +4005,8 @@ step(function () {
 	window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, pointerId: 201, clientX: cx + 60, clientY: cy + 40, button: 0, buttons: 1 }));
 	window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: 201, clientX: cx + 60, clientY: cy + 40, button: 0, buttons: 0 }));
 	var d1 = { x: T.hudState.x, y: T.hudState.y };
-	EDGE_E.drag = {
-		before: d0, after: d1, dx: Math.round(d1.x - d0.x), dy: Math.round(d1.y - d0.y),
-		translate: String(ball.style.translate || ''), cursor: getComputedStyle(ball).cursor
-	};
+	EDGE_E.drag = { before: d0, after: d1, dx: Math.round(d1.x - d0.x), dy: Math.round(d1.y - d0.y),
+		translate: String(ball.style.translate || ''), cursor: getComputedStyle(ball).cursor };
 	ck('drag-works-after-glide-and-reveal',
 		Math.abs(EDGE_E.drag.dx - 60) <= 3 && Math.abs(EDGE_E.drag.dy - 40) <= 6 &&
 		EDGE_E.drag.translate === '',
@@ -3951,6 +4017,263 @@ step(function () {
 	T.hudState.ball = true; T.setHud(true); T._finishHudAnim();
 });
 
+/* ----------------------------------------------------------------
+ * B) no-flash-on-g-during-showing-glow：钉 50% / 99% 逐项证"无硬切"
+ * ---------------------------------------------------------------- */
+var FLASH_E = window.__FLASH__ = {};
+function flashClose(a, b, eps) { return Math.abs(parseFloat(a) - parseFloat(b)) <= (eps == null ? 0.02 : eps); }
+function flashScale(s) {
+	var m = /matrix\(([^)]+)\)/.exec(String(s || ''));
+	if (!m) return null;
+	return parseFloat(m[1].split(',')[0]);
+}
+step(function () {
+	var T = window.__TTN__, ball = gBall();
+	gForceVisible(T);
+	gForceHiddenQuick(T);
+	gKeyPress();                       // showing-grow
+	T._ballVisFinishGrow();            // showing-glow 动画开始
+	gPinAllAt(ball, 0.5);             // 与 v0.6.2 同一套：grow 的 fill:both 动画也要钉到 50%
+	void ball.offsetWidth;
+	var pre = snapBall();
+	gKeyPress();                       // 反向
+	void ball.offsetWidth;
+	var post = snapBall();
+	FLASH_E.at50 = { pre: pre, post: post };
+	var ok50 = flashClose(pre.opacity, post.opacity, 0.02) &&
+		flashClose(flashScale(pre.transform), flashScale(post.transform), 0.02) &&
+		flashClose(pre.halo, post.halo) && flashClose(pre.glow, post.glow) &&
+		(function () { var a = gFilterParts(pre.filter), b = gFilterParts(post.filter);
+			return flashClose(a.saturation, b.saturation) && flashClose(a.brightness, b.brightness); })() &&
+		gCanonShadow(pre.boxShadow) === gCanonShadow(post.boxShadow) &&
+		pre.rows.every(function (v, i) { return flashClose(v, post.rows[i]); }) &&
+		post.cls === true && post.phase === 'hiding-glow';
+	ck('no-flash-on-g-during-showing-glow【钉 50%】', ok50,
+		'50% 按 G：transform/opacity/filter/boxShadow/.halo/.hover-glow/三行 opacity 全部连续、.ttn-ballvis 仍在、phase=hiding-glow: ' +
+		JSON.stringify(FLASH_E.at50));
+	/* 终点仍等于 hiding-glow / hiding-shrink 设计值 */
+	FLASH_E.end50 = { phase: T._ballVis.phase, timer: !!T._ballVis.timer, anims: (T._ballVis.anims || []).length };
+	ck('g-during-showing-glow-no-flash【终点】',
+		FLASH_E.end50.phase === 'hiding-glow' && FLASH_E.end50.timer === true && FLASH_E.end50.anims > 0,
+		'反向终点走既有 hiding-glow → hiding-shrink 状态机（定时器/WAAPI 都在）: ' + JSON.stringify(FLASH_E.end50));
+	T._ballVisFinishGlow(); T._ballVisFinishShrink();
+	gForceVisible(T);
+});
+
+step(function () {
+	var T = window.__TTN__, ball = gBall();
+	gForceHiddenQuick(T);
+	gKeyPress();
+	T._ballVisFinishGrow();
+	gPinAllAt(ball, 0.99);
+	void ball.offsetWidth;
+	var pre = snapBall();
+	gKeyPress();
+	void ball.offsetWidth;
+	var post = snapBall();
+	FLASH_E.at99 = { pre: pre, post: post };
+	var ok99 = flashClose(pre.opacity, post.opacity, 0.02) &&
+		flashClose(flashScale(pre.transform), flashScale(post.transform), 0.02) &&
+		flashClose(pre.halo, post.halo) && flashClose(pre.glow, post.glow) &&
+		(function () { var a = gFilterParts(pre.filter), b = gFilterParts(post.filter);
+			return flashClose(a.saturation, b.saturation) && flashClose(a.brightness, b.brightness); })() &&
+		gCanonShadow(pre.boxShadow) === gCanonShadow(post.boxShadow) &&
+		pre.rows.every(function (v, i) { return flashClose(v, post.rows[i]); }) &&
+		post.cls === true && post.phase === 'hiding-glow';
+	ck('no-flash-on-g-during-showing-glow【钉 99%】', ok99,
+		'99% 按 G：逐项连续（修前 opacity 0.999986→0、transform scale 0→1 是硬切）: ' + JSON.stringify(FLASH_E.at99));
+	ck('g-during-showing-glow-no-flash',
+		ok99 && (function () { var a = gFilterParts(pre.filter), b = gFilterParts(post.filter);
+			return flashClose(a.saturation, b.saturation) && flashClose(a.brightness, b.brightness); })() &&
+		gCanonShadow(pre.boxShadow) === gCanonShadow(post.boxShadow),
+		'显示动画发光阶段按 G 不再闪一下（撤回修复 → 本条变红）: ' +
+		JSON.stringify({ preO: pre.opacity, postO: post.opacity, preS: flashScale(pre.transform), postS: flashScale(post.transform) }));
+	T._ballVisFinishGlow(); T._ballVisFinishShrink();
+	gForceVisible(T);
+});
+
+/* ----------------------------------------------------------------
+ * C) 消失位置的点击 / 拖动交互（window/document 捕获 + pointer/mouse 双通道）
+ * ---------------------------------------------------------------- */
+var RV_E = window.__RV__ = {};
+step(function () {
+	var T = window.__TTN__, ball = gBall();
+	gForceVisible(T);
+	gForceHiddenQuick(T);
+	RV_E.zone = { cx: T._reveal.cx, cy: T._reveal.cy };
+	RV_E.before = { x: T.hudState.x, y: T.hudState.y, ball: T.hudState.ball,
+		ballHidden: T.hudState.ballHidden, armed: T._reveal.armed, clicks: T._reveal.clicks };
+	/* 球 display:none → 特意从 window 派发 pointerdown（元素级监听收不到） */
+	pev('pointerdown', RV_E.zone.cx, RV_E.zone.cy, 601, window);
+	RV_E.press = { press: !!T._reveal.press, timer: !!T._reveal.timer, armed: T._reveal.armed,
+		ballHidden: T.hudState.ballHidden };
+	ck('click-vanished-spot-opens-panel【按下】',
+		RV_E.press.press === true && RV_E.press.timer === false && RV_E.press.ballHidden === true,
+		'热区按下（球 display:none）仍被 window 捕获阶段收到，且立刻 cancelRevealTimer（不等 600ms）: ' + JSON.stringify(RV_E.press));
+	pev('pointerup', RV_E.zone.cx, RV_E.zone.cy, 601, window);
+	void ball.offsetWidth;
+	RV_E.click = { ball: T.hudState.ball, ballHidden: T.hudState.ballHidden,
+		clicks: T._reveal.clicks, armed: T._reveal.armed, timer: !!T._reveal.timer,
+		rootDisplay: getComputedStyle(gRoot()).display, ballDisplay: getComputedStyle(ball).display,
+		phase: T._ballVis.phase, cls: ball.classList.contains('ttn-ballvis'),
+		opacity: getComputedStyle(ball).opacity, transform: getComputedStyle(ball).transform,
+		saved: (function () { try { return JSON.parse(localStorage.getItem('ttn.hud.v4') || '{}'); } catch (e) { return {}; } })() };
+	ck('click-vanished-spot-opens-panel',
+		RV_E.click.ball === false && RV_E.click.ballHidden === false &&
+		RV_E.click.clicks === RV_E.before.clicks + 1 &&
+		RV_E.click.armed === false && RV_E.click.timer === false &&
+		RV_E.click.rootDisplay === 'block' &&
+		RV_E.click.saved.ball === false && RV_E.click.saved.ballHidden === false,
+		'点击消失位置 → 立即显现 + 展开面板（ball=false、面板 display=block、写盘、热区与计时器清空）: ' + JSON.stringify(RV_E.click));
+	ck('click-vanished-spot-opens-panel【原子可见】',
+		RV_E.click.phase === 'idle' && RV_E.click.cls === false &&
+		RV_E.click.ballDisplay === 'none' && RV_E.click.rootDisplay === 'block',
+		'"立即"用原子落到可见静止态（无半透明中间帧、.ttn-ballvis 已摘、状态与 DOM 自洽）: ' +
+		JSON.stringify({ phase: RV_E.click.phase, cls: RV_E.click.cls, ball: RV_E.click.ballDisplay, root: RV_E.click.rootDisplay }));
+	gForceVisible(T);
+});
+
+step(function () {
+	/* 拖动：热区内按下 → 移动 60/40 → 球出现且跟手；松手保存、cursor 仍 pointer */
+	var T = window.__TTN__, ball = gBall();
+	gForceHiddenQuick(T);
+	var c = { cx: T._reveal.cx, cy: T._reveal.cy };
+	var before = { x: T.hudState.x, y: T.hudState.y, drags: T._reveal.drags };
+	pev('pointerdown', c.cx, c.cy, 602, window);
+	pev('pointermove', c.cx + 60, c.cy + 40, 602, window);
+	void ball.offsetWidth;
+	var during = { x: T.hudState.x, y: T.hudState.y, ball: T.hudState.ball,
+		ballHidden: T.hudState.ballHidden, armed: T._reveal.armed,
+		drags: T._reveal.drags, display: getComputedStyle(ball).display,
+		opacity: getComputedStyle(ball).opacity, phase: T._ballVis.phase };
+	pev('pointerup', c.cx + 60, c.cy + 40, 602, window);
+	RV_E.drag = { before: before, during: during,
+		after: { x: T.hudState.x, y: T.hudState.y, cls: ball.classList.contains('ttn-drag'),
+			dragging: !!ball.__ttnDragging, press: !!T._reveal.press,
+			translate: String(ball.style.translate || ''),
+			cursor: getComputedStyle(ball).cursor,
+			saved: (function () { try { return JSON.parse(localStorage.getItem('ttn.hud.v4') || '{}'); } catch (e) { return {}; } })() } };
+	ck('drag-vanished-spot-moves-ball',
+		during.ball === true && during.ballHidden === false && during.display !== 'none' &&
+		during.phase === 'idle' && during.armed === false && during.drags === before.drags + 1 &&
+		during.x - before.x >= 40 && during.y - before.y >= 15,
+		'拖动消失位置 → 立即显现（球态、当拍可见）+ 跟手 ≥40/15px + 立刻清热区: ' +
+		JSON.stringify({ before: before, during: during }));
+	ck('drag-vanished-spot-moves-ball【松手】',
+		!RV_E.drag.after.cls && !RV_E.drag.after.dragging && !RV_E.drag.after.press &&
+		RV_E.drag.after.translate === '' && RV_E.drag.after.cursor === 'pointer' &&
+		Math.abs(RV_E.drag.after.saved.x - during.x) < 0.51 &&
+		Math.abs(RV_E.drag.after.saved.y - during.y) < 0.51,
+		'松手保存（坐标落盘）、cursor 仍 pointer、无 .ttn-drag / __ttnDragging / translate / press 残留: ' +
+		JSON.stringify(RV_E.drag.after));
+	gForceVisible(T);
+});
+
+step(function () {
+	/* reveal-click-vs-dwell：400ms 就松手仍算点击；纯悬停 600ms 只出现球不展开面板 */
+	var T = window.__TTN__;
+	gForceVisible(T); gForceHiddenQuick(T);
+	var c = { cx: T._reveal.cx, cy: T._reveal.cy };
+	pev('pointerdown', c.cx, c.cy, 603, window);
+	var timerAfterDown = !!T._reveal.timer;
+	window.__RV_CLICK400__ = { t0: Date.now(), timer: timerAfterDown };
+	ck('reveal-click-vs-dwell【按下取消 dwell】', timerAfterDown === false,
+		'按下即 cancelRevealTimer（点击/拖动优先于 600ms dwell）: ' + JSON.stringify({ timer: timerAfterDown }));
+});
+
+step(function () {
+	/* 上一步与这一步间隔 380ms ≈ 400ms —— 现在才松手，仍必须算点击（不走 dwell） */
+	var T = window.__TTN__, R = window.__RV_CLICK400__ || {};
+	pev('pointerup', T._reveal.cx || (T.ballAt().x + T.hudCache.BALL / 2), T._reveal.cy || (T.ballAt().y + T.hudCache.BALL / 2), 603, window);
+	var res = { ball: T.hudState.ball, ballHidden: T.hudState.ballHidden,
+		armed: T._reveal.armed, clicks: T._reveal.clicks,
+		rootDisplay: getComputedStyle(gRoot()).display, elapsed: Date.now() - (R.t0 || 0) };
+	ck('reveal-click-vs-dwell',
+		res.ball === false && res.ballHidden === false && res.armed === false &&
+		res.rootDisplay === 'block' && res.elapsed >= 300,
+		'≈400ms 就松手的点击仍算点击（展开面板），不误走 600ms dwell: ' + JSON.stringify(res));
+	/* 纯悬停 600ms：只出现球不展开面板（保留原行为） */
+	gForceVisible(T); gForceHiddenQuick(T);
+	pointerMoveTo(T._reveal.cx, T._reveal.cy);
+	RV_E.dwell0 = { timer: !!T._reveal.timer, ball: T.hudState.ball, ballHidden: T.hudState.ballHidden,
+		clicks: T._reveal.clicks, rootDisplay: getComputedStyle(gRoot()).display };
+});
+
+step(function () {
+	/* 纯悬停 dwell 中间帧：≈380ms 还没到 600ms，球必须仍隐藏 */
+	var T = window.__TTN__;
+	RV_E.dwellMid = { ballHidden: T.hudState.ballHidden, timer: !!T._reveal.timer,
+		clicks: T._reveal.clicks, armed: T._reveal.armed };
+	ck('reveal-click-vs-dwell【悬停 380ms 不唤回】',
+		RV_E.dwellMid.ballHidden === true && RV_E.dwellMid.timer === true &&
+		RV_E.dwellMid.clicks === RV_E.dwell0.clicks,
+		'纯悬停 ≈380ms 不出现（点击/拖动与悬停互不打断）: ' + JSON.stringify(RV_E.dwellMid));
+});
+
+step(function () {
+	var T = window.__TTN__, ball = gBall();
+	/* 上一步之后已经过了 760ms ≥600ms：纯悬停只出现球，不展开面板 */
+	RV_E.dwell1 = { ball: T.hudState.ball, ballHidden: T.hudState.ballHidden,
+		clicks: T._reveal.clicks, rootDisplay: getComputedStyle(gRoot()).display,
+		ballDisplay: getComputedStyle(ball).display, phase: T._ballVis.phase, armed: T._reveal.armed };
+	ck('reveal-click-vs-dwell【纯悬停】',
+		RV_E.dwell1.ball === true && RV_E.dwell1.ballHidden === false &&
+		RV_E.dwell1.clicks === RV_E.dwell0.clicks &&
+		RV_E.dwell1.rootDisplay === 'none' && RV_E.dwell1.ballDisplay !== 'none' &&
+		RV_E.dwell1.armed === false,
+		'纯悬停 600ms 只出现球（ball=true、面板 none、clicks 不增），与点击/拖动互不打断: ' +
+		JSON.stringify({ dwell0: RV_E.dwell0, dwell1: RV_E.dwell1 }));
+	T._ballVisFinishGrow(); T._ballVisFinishShow();
+	T._revealDisarm('reveal-test-end');
+	gForceVisible(T);
+});
+
+/* 双通道（mousedown 兜底）+ 按 pointerId 去重 */
+step(function () {
+	var T = window.__TTN__, ball = gBall();
+	gForceHiddenQuick(T);
+	var c = { cx: T._reveal.cx, cy: T._reveal.cy }, clicks0 = T._reveal.clicks;
+	/* 用 MouseEvent 走 mousedown/mouseup 通道（聊天扩展会吃掉 pointer 事件） */
+	var md = new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: c.cx, clientY: c.cy, button: 0, buttons: 1 });
+	window.dispatchEvent(md);
+	var mu = new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: c.cx, clientY: c.cy, button: 0, buttons: 0 });
+	window.dispatchEvent(mu);
+	RV_E.mouse = { clicks: T._reveal.clicks - clicks0, ball: T.hudState.ball,
+		ballHidden: T.hudState.ballHidden, rootDisplay: getComputedStyle(gRoot()).display };
+	ck('reveal-mouse-channel-fallback',
+		RV_E.mouse.clicks === 1 && RV_E.mouse.ball === false && RV_E.mouse.ballHidden === false &&
+		RV_E.mouse.rootDisplay === 'block',
+		'mousedown/mouseup 兜底通道同样能点击展开（pointer 被扩展吃掉也不失效）: ' + JSON.stringify(RV_E.mouse));
+	gForceVisible(T);
+	/* pointerdown + mousedown 同物理按下只算一次（按 pointerId/同位置短窗口去重） */
+	gForceHiddenQuick(T);
+	var c2 = { cx: T._reveal.cx, cy: T._reveal.cy }, clicks1 = T._reveal.clicks;
+	pev('pointerdown', c2.cx, c2.cy, 604, window);
+	window.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: c2.cx, clientY: c2.cy, button: 0, buttons: 1, pointerId: 604 }));
+	var pressAfterBoth = !!T._reveal.press;
+	pev('pointerup', c2.cx, c2.cy, 604, window);
+	RV_E.dedup = { clicks: T._reveal.clicks - clicks1, pressAfterBoth: pressAfterBoth };
+	ck('reveal-pointer-id-dedup',
+		RV_E.dedup.clicks === 1 && pressAfterBoth === true,
+		'pointerdown + mousedown 双通道按 pointerId/同位置去重（一次按下只展开一次）: ' + JSON.stringify(RV_E.dedup));
+	T._revealDisarm('reveal-test-end');
+	gForceVisible(T);
+});
+
+/* 版本号 / CHANGELOG / 开关 的浏览器侧断言 */
+step(function () {
+	var T = window.__TTN__;
+	ck('version-rolled-back-to-0.7.2',
+		T.version === '0.7.2' && /^v0\.7\.2$/.test((q('ttn-ver') || {}).textContent || ''),
+		'__TTN__.version 与面板版本号都是 0.7.2: ' + JSON.stringify({ api: T.version, ui: (q('ttn-ver') || {}).textContent }));
+	var cl = T.report().changelog || [];
+	ck('changelog-no-0.7.3',
+		cl.length > 0 && cl[0][0] === '0.7.2' && !JSON.stringify(cl).includes('0.7.3'),
+		'CHANGELOG 首条是 0.7.2、整份日志无 0.7.3 字样: ' + JSON.stringify({ first: cl[0] && cl[0][0], has73: JSON.stringify(cl).includes('0.7.3') }));
+	ck('edge-glide-switch-writable',
+		T.edgeGlide === false && (T.edgeGlide = true, T.edgeGlide === true) && (T.edgeGlide = false, T.edgeGlide === false),
+		'__TTN__.edgeGlide 可写、默认 false（控制台 = true 即可恢复滑行）: ' + String(T.edgeGlide));
+});
 /* ================================================================
  * 0.7.1 新增：与 TankTrouble Color Lab 扩展的兼容性（真实浏览器里验）
  *

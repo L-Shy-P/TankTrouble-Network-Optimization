@@ -3,7 +3,7 @@
 // @name:zh-CN   TankTrouble 网络优化
 // @name:ja      TankTrouble ネットワーク最適化
 // @namespace    tt.network.optimization
-// @version      0.7.3
+// @version      0.7.2
 // @description  Richer, more real-time and more accurate network display + real optimization (render-time smoothing, local authority, dead reckoning). No server, no network config, not a VPN.
 // @description:zh-CN 更丰富、更实时、更准确的网络情况显示 + 真正的网络优化（渲染期平滑 / 本地权威 / 静默外推）。不用服务器、不用改网络配置、不是加速器。
 // @author       L-Shy-P
@@ -38,7 +38,7 @@
 
 	if (window.__TTN__) return;
 
-	const VERSION = '0.7.3';
+	const VERSION = '0.7.2';
 	/* ==================== 动画证据通道（animTrace） ====================
 	 * 用户遇到"闪一下直接到终点"时，直接把 __TTN__.trace() 的输出发回来。
 	 * 每条记录：时间 / create|cancel|finish|preempt|skipped-writer / family / name /
@@ -125,15 +125,12 @@
 	}
 	// 变更日志：只记"人看得懂的行为变化"，方便回退时对照
 	const CHANGELOG = [
-	['0.7.3', '修 0.7.2 没修掉的那一半 + 新增"找不回脚本"的物理兜底。**现象**（用户实测，有控制台证据）：装 0.7.2 后按 G 还是回不来，只有手动 `s.ballHidden=false; s.hidden=false; localStorage.setItem(...)` 再 reload 才恢复；当时控制台实测 hudState={ball:true, hidden:true, ballHidden:true}。',
-		'**真因**（比上次的推断更靠后一步）：不是 startBallShow() 被挡，而是 toggleBallHidden() 开头的 `if (hudState.hidden)` 分支 —— 整块 HUD 被 Ctrl+Shift+L 关掉时，G 走这条路，只把 ballHidden 取反、改一下 hudState 就 return，**从来没有调用 setHudHidden(false)**，所以屏幕一动不动（ballHidden:true → G 把它翻成 false，hidden 仍是 true，还是什么都没有；用户把 hidden 也置 false 才恢复）。**修法**：G 是最后的安全网 —— 命中该分支时先 `setHudHidden(false)`（它会顺手解除 ballHidden 并播出现动画）再直接 return，同一次按键绝不播两段动画。回归 g-recovers-when-hud-hidden（smoke + 浏览器各一条），撤回修复后两条都红。',
-		'顺带修掉 0.7.2 自己引入的连带回归：setHudHidden() 里"显示整块 HUD 时解除 ballHidden"那段被放在了 `if (hudState.hidden === !!on) return;` **之前**，于是"本来就显示着"时按 Ctrl+Shift+L 也会把正在跑的隐藏动画整个撤掉（浏览器回归 no-instant-land-during-ballvis 在 0.7.2 上是红的：动画被 cancel 后 currentTime 变 null，整步直接抛异常）。现在先判"真的改变了显隐"再动状态机，并把解除 ballHidden 放到状态机收口之后（新播的出现动画不会再被自己撤一次）。',
-		'**新功能（用户原话逐条实现）**：① 隐藏动画播放时球**同时**丝滑移到最近的屏幕边缘（左右上下四边取最近，另一轴坐标严格不变，到边留 8px）；② 隐藏完成后在"球消失的位置"建一个 56×56 热区，鼠标移进去停留 ≥600ms 球就**在原地**显现（不回到隐藏前的位置），移出热区立刻取消计时；③ hudState.hidden=true（整块 HUD 关着）时不唤回；④ 显现后清掉热区与计时器，再按 G 重新建立。常量暴露在 `__TTN__.reveal = { zone: 56, dwell: 600 }`（不写盘），状态/计数在 `__TTN__._reveal`、滑行轨迹在 `__TTN__._edgeGlide`。',
-		'**实现要点**：位置用和回弹同一条 16ms 逐帧插值（easeOutCubic），不用 CSS 过渡、不留 inline transition；隐藏期间 transform 已被"缩小"的 WAAPI 占着，所以位置改走**独立的 `translate` 属性通道**（translate→rotate→scale→transform 是四个互不覆盖的属性）→ 滑行与变暗/缩小是**并行**两条，不是串行；滑行时长 = 隐藏动画总时长 × 0.75（650ms → 488ms，实测仍在 420~600ms 窗口内），并且 ballVisFinalHidden() 会无条件把坐标钉死在边缘（定时器被后台节流也不半途而废）再写盘；唤回只用一个 document 级 **passive** pointermove 判距，不插可见 DOM、不吃默认行为。隐藏期间 refreshHud/clampHud/applyAnchorNow/applyHudVisibility 的守门一条没动（滑行有自己的写入口，和它们无关）。',
-		'**实测**（Chrome headless 1920×1080，虚拟时间推进）：起跑那一拍 phase=hiding-glow、glide.active=true、位置已在独立通道（split=true）、dur=488ms < 隐藏动画 650ms；t≈368ms（隐藏动画还在播）时坐标已走 373/379px（98%）、DOM 实测位移 373px、逐帧轨迹 24 个采样点单调逼近目标 → 是"同拍推进"而不是"结束后才跳"；落地在最近边（top）且离边 8.00px，另一轴坐标严格不动；停留 380ms 不出现、760ms 出现（phase=showing-grow、display=flex、ballHidden=false），唤回后坐标仍是边缘坐标。',
-		'回归（两套都只增不减）：hide-glides-to-nearest-edge（四边各一次 + 只动一条轴 + 落盘 + 已贴边则跳过 + 时长窗口）、reveal-on-dwell（进热区/计时、380ms 不够、≥600ms 出现且走出现动画、移出即取消）、no-reveal-when-hud-hidden、g-recovers-when-hud-hidden（含"再按一次 G 仍能正常隐藏"）、reveal-keeps-edge-position，另加 hide-glide-starts-with-animation / hide-glide-duration-fits-hide / hide-glide-advances-mid-animation / hide-glide-is-smooth-not-a-jump / reveal-zone-armed-at-vanished-spot / drag-works-after-glide-and-reveal。每条都做了"撤回修复 → 对应回归变红"的反例验证。测试：node ttn-smoke-test.js 366 → 384 项、浏览器 _ui_harness.js 247 → 262 项（1920×1080），全绿。'],
-	['0.7.2', '用户实测 HUD 完全消失（油猴显示已启用）：控制台实测 hudState={ball:true, hidden:true, ballHidden:true}。真因两条：① 前几轮给 G 加的 defaultPrevented 让位守卫，被聊天扩展的 document-capture keydown 触发后 G 彻底失效，藏起来的球再也叫不回来；② Ctrl+Shift+L 只切 hidden、不管 ballHidden，于是「显示 HUD」时屏幕上仍然什么都没有。修法：撤掉 G 的 defaultPrevented 守卫（我们本来就不 preventDefault，不影响别人）；setHudHidden(false) 时一并解除 ballHidden 并播放球的出现动画。'],
-	
+	['0.7.2', '用户实测 HUD 完全消失（油猴显示已启用）：控制台实测 hudState={ball:true, hidden:true, ballHidden:true}，装了 0.7.2 之后按 G 依然叫不回来，只有手动 `s.ballHidden=false; s.hidden=false; localStorage.setItem(...)` 再 reload 才恢复。**症状→真因**：① 前几轮给 G 加的 defaultPrevented 让位守卫，会被聊天扩展在 document 捕获阶段给字母键 preventDefault 后触发，于是 G 彻底失效；② Ctrl+Shift+L 只切 hidden、不管 ballHidden，"显示 HUD"时屏幕上仍然什么都没有；③ 比前两条更靠后一步、也是"修了小 bug 却没修掉"的那一半：整块 HUD 关着时按 G，toggleBallHidden() 开头的 `if (hudState.hidden)` 分支只把 ballHidden 取反、改一下 hudState 就 return，**从来没有调用 setHudHidden(false)**，所以屏幕一动不动（hidden 仍是 true）。另外 0.7.2 自己引入了连带回归：setHudHidden() 里"显示整块 HUD 时解除 ballHidden"那段被放在 `if (hudState.hidden === !!on) return;` 之前，于是"本来就显示着"时按 Ctrl+Shift+L 也会把正在飞行的隐藏动画整个撤掉（浏览器回归 no-instant-land-during-ballvis 在 0.7.2 上是红的）。',
+		'**修法**：撤掉 G 的 defaultPrevented 守卫（我们本来就不 preventDefault，不影响别人）；setHudHidden(false) 一并解除 ballHidden 并播放出现动画；G 是最后的安全网 —— 命中 hidden 分支时先 setHudHidden(false) 再 return，同一次按键绝不播两段动画；setHudHidden() 先判"真的改变了显隐"再动状态机，把解除 ballHidden 放到状态机收口之后（新播的出现动画不会再被自己撤一次）。回归 g-recovers-when-hud-hidden（smoke + 浏览器各一条），撤回修复后两条都红。',
+		'**边缘滑行 / 悬停唤回（现在暂时关闭滑行）**：隐藏时曾让球同时丝滑移到最近的屏幕边缘（左右上下取最近、另一轴坐标不变、离边 8px），并在"球消失的位置"建 56×56 热区，鼠标停留 ≥600ms 让球原位显现 —— 这是"按键全被别的脚本吃掉"时找不回脚本的物理安全网。实现：位置走独立的 `translate` 属性通道（与 transform 上的缩小 WAAPI 并行）、16ms rAF 逐帧 easeOutCubic 插值（滑行时长 = 隐藏动画总时长 ×0.75，默认 650ms→488ms），ballVisFinalHidden() 无条件把坐标钉到边缘再写盘；唤回只用一个 document 级 passive pointermove 判距，不插可见 DOM、不吃默认行为；hidden=true 时不唤回；显现后清热区与计时器。现在按用户要求"按 G 就原地消失出现"，滑行默认关闭（开关 `__TTN__.edgeGlide`，默认 false、可写、不写盘）：关闭时 startEdgeGlide()/finishEdgeGlide() 只做无副作用收口，不改 x/y、不落盘、不写 translate 通道，球严格原地消失，热区中心即消失位置；代码一行没删，`__TTN__.edgeGlide = true` 可随时恢复，回归两态各验一次（打开仍滑到最近边 / 关闭坐标严格不变）。调试 API `_nearestEdgeAnchor / _edgeGlideDur / _startEdgeGlide / _ballPose / _settleSplitPose` 全部保留。',
+		'**修"显示动画发光阶段按 G 球闪一下"**：钉时间探针把 showing-glow 推进到 50% / 99% 后逐项读 computed，发现按 G 那一帧 `opacity` 与 `transform` 被硬切 —— 50% 时修前 pinned opacity=0.929959 / transform=matrix(0.929959,0,0,0.929959,-2,-2)，按 G 后立刻变成 opacity=0 / transform=matrix(1,0,0,1,-2,-2)；99% 时 0.999986→0、scale 0→1；而 filter / boxShadow / .halo / .hover-glow / 三行文字 opacity 全程连续（saturate(.940466) brightness(1.18926) 等）。**真因**：reverseBallVisToHide() 虽然"先快照 live 再 cancel"，但 ballVisLive() 只采了球自身 filter/boxShadow/opacity 之外的一堆子属性，没把 grow 阶段动画（fill:both）实际渲染出来的 transform/opacity 当成起点；startBallShow() 写下的内联 `transform=ballVisPose(0)`、`opacity=0` 在 showing-glow 期间一直没更新，showing-glow 的 WAAPI 也只动 filter 与发光/文字（不动 transform/opacity），等 ballVisCancelKeepClass() 撤掉动画后，computed 立刻回落到那两个陈旧内联值 —— 即"按 G 那一帧球从当前亮度突然变全透明、尺寸又从当前缩放跳到满尺寸"。**修法**：反向时先从当前实时 computed 取全量 live 快照（含 transform / opacity），取消动画前把这两条内联值同步成实时值；反向的 hiding-glow 从这份实时值接着淡出（filter 从 live.filter→DIM_MID，发光/文字从 live 值→0），整段反向期间 `.ttn-ballvis`（transition:none）保持有效，终点仍严格等于 hiding-glow / hiding-shrink 的设计值。回归 no-flash-on-g-during-showing-glow（钉 99% 逐项连续）+ g-during-showing-glow-no-flash（撤回→变红）。',
+		'**新交互："球只是看不见，交互还在"**：球 display:none 时，在热区内点击（pointerdown+pointerup 位移 ≤4px）→ **立即显现并展开面板**（不等 600ms dwell；hudState.ball=false + 走既有 hudAnimate(false) 路径，状态自洽、写盘）；热区内按下后移动 >4px → **立即显现（球态）并让球跟着鼠标走**（hudState.x/y = ox+dx/oy+dy + clampHud(true)，松手走既有 throwVelocity/throwHud 或 saveHudState()，无 class/标志残留）。事件通道：球隐藏时 installHudDrag() 的 `el.contains(ev.target)` 判定不到，所以在 window + document **捕获阶段**同时监听 pointerdown + mousedown 双通道（聊天扩展会 preventDefault 字母/指针事件），按 pointerId 去重，不插可见 DOM、不 preventDefault 无关事件。"立即"选择原子路径 `ballVisFinishShow()` 等价的"清隐藏内联 + 落可见静止态"，点击/拖动结果当拍可见，没有半透明中间帧；显现后立刻 disarmRevealZone() 清掉热区与 dwell 计时器，点击/拖动前先 cancelRevealTimer()。守卫：仅 hudState.ballHidden && !hudState.hidden && CFG.hud && !ballVisAnimating() 时生效；hidden:true 时点击/拖动都不生效。现有"悬停 ≥600ms 唤回（只出现球、不展开面板）"照常保留，与点击/拖动共存互不打断。',
+		'**回归与测试**：本版共补 no-flash-on-g-during-showing-glow / g-during-showing-glow-no-flash、滑行两态开关用例（打开仍滑到最近边、默认关闭坐标严格不变）、click-vanished-spot-opens-panel、drag-vanished-spot-moves-ball、reveal-click-vs-dwell（400ms 松手仍算点击、纯悬停 600ms 只出现球）、no-reveal-interaction-when-hud-hidden 等，每条都做"撤回实现 → 对应用例变红"的反例验证；既有 hide-glides-to-nearest-edge / reveal-on-dwell / no-reveal-when-hud-hidden / g-recovers-when-hud-hidden / reveal-keeps-edge-position / drag-works-after-glide-and-reveal 全部保留并改成开关两态。node ttn-smoke-test.js 384 项起、浏览器 _ui_harness.js 262 项起，两套只增不减、全绿（1920×1080）。本版不独占新版本号：上一个尚未上传的版本号直接退回（远端 main 仍是 73e8e9e / 0.7.2、远端 tags 只有 v0.7.1），因此 @version / VERSION / README badge 全部保持 0.7.2，CHANGELOG 合并成这一条完整中文记录，本地对应 tag 删除、不推任何 tag、只推 origin/main。'],
 		['0.7.1', '修「装了 TankTrouble Color Lab 扩展后，游戏里的配色 / 涂装不生效」（用户实测）。实测方法：headless Chrome 157 + 真 WebSocket + 按 content.js 原文 1:1 复刻 Color Lab 的两处 prototype 补丁（① WebSocket.prototype.send 外面套一层，只处理 {"_typeId":39…}；② WebSocket.prototype.onmessage 换成链式访问器，get 返回 this.__ttOrigHandler、set 里把游戏的 handler 包一层再交给原生 setter），两种加载顺序各跑一遍。结论：TTN 自己的收发观测没坏（framesIn 108/109、framesOut 16、gapLog 107/108、netMetrics 延迟 36~46ms / 稳定度 84~89% 都有值，HUD 分级色 rgb(74,222,128) 不灰），**真正被卡住的是 Color Lab**：我们在 socket 实例上用 defineProperty 抢了 onmessage，把原型上那一层整块遮住 —— 游戏执行 ws.onmessage = h 时只命中我们的 setter，Color Lab 的 __ttOrigHandler 永远是 undefined，它的 onmessage 包装在游戏连接上被调用 **0 次**（顺序 A / B 都是 0，而同一个 socket 我们的帧计数一帧不少）。',
 			'修法：① 不再在实例上抢 onmessage，入帧观测完全靠 instrument 时自持的那条原生 addEventListener 监听（它不依赖游戏怎么注册、也不会顶掉别人）—— 实测修后 Color Lab 的 onmessage 包装在游戏连接上被调用 69 → 177 次（多出来的是我们自己的探测连接也一并在内），游戏自己的 handler 仍是每帧恰好一次（帧数 = handler 调用数 = 108/109，不双发）。② 出帧仍是**实例级**包装（绝不动 prototype，避免和别人的 prototype 包装互相覆盖），但每次发送时沿原型链现取下一个 send，于是 Color Lab 无论在我们之前还是之后包 prototype.send 都不会被旁路（实测它的 send 包装在游戏连接上被调用 19 次 = 16 次游戏发送 + 3 次我们的探测，与 framesOut=16 完全对齐，不丢不重）。③ 取函数失败才兜底，真正 call 出去的异常原样抛给调用方 —— 否则「发出去了但抛了错」会被我们吞掉再补发一次 = 真的重复发送（这个坑实测踩到过：framesOut 只 +10 而对方的包装被调 20 次）。',
 			'同时修掉 0.7.0 自身的两个真问题：① hookHealth() 引用了块级函数声明 WrappedWS（本文件是 strict mode，块里声明的函数在块外不可见）→ report().hooks.ws 永远返回 unknown、err 是「WrappedWS is not defined」；现在 WrappedWS/instrument 提到外层作用域，两种加载顺序实测都报 ttn。② Color Lab 在分享涂装时会开一条连 ttcl-share.wazzey.workers.dev 的 socket，而 classifyUrl 只看路径 → 它被当成 kind:other 的游戏连接参与竞争：把游戏帧流暂停 1 秒后实测 primaryConn() 直接变成那条分享连接，面板「线路 / 延迟 / 稳定度」全成了分享服务器的数字（稳定度从 88% 虚高到 99%），它的 130 个帧样本还把游戏的 gapLog 污染了（外来连接 gapLog=130 → 修后 0）；同一个原因还会让自建 ping 探测**连到第三方 worker 上**（实测探测目标从 ws://colorlab-share.test/.../share 变回 ws://eu-mp1.tanktrouble.com/.../game）。现在分类先判主机：不是 tanktrouble.com 一律 kind=foreign，只记 framesIn/framesOut、不进 gapLog/延迟/稳定度、不参与 primaryConn，report() 新增 excludedForeign（实测 MISSING → 1）。',
@@ -3808,7 +3805,9 @@
 	const BALLVIS = { GLOW: 430, SHRINK: 220, GROW: 220, GLOW_IN: 430,
 		DIM_MID: 'saturate(.55) brightness(.55)', DIM_FINAL: 'saturate(.15) brightness(.25)' };
 	/* 临场观察用倍率：__TTN__.ballVis.slow 默认 2.7，设 1 恢复原速；只乘时长，不改顺序/终态。 */
-	const ballVisTune = { slow: 1 };
+	/* 用户："现在暂时关闭丝滑移动功能，按 G 就原地消失出现。"
+	 * 代码一行不删，只加开关：默认 false（不写盘，控制台 __TTN__.edgeGlide = true 可随时恢复）。 */
+	const ballVisTune = { slow: 1, edgeGlide: false };
 	function ballVisDur(ms) {
 		const s = parseFloat(ballVisTune.slow);
 		return Math.max(30, Math.round(ms * (isFinite(s) && s > 0 ? s : 1)));
@@ -4251,7 +4250,7 @@
 		}
 	}
 
-	/* ============ 隐藏时滑到最近边缘 + 悬停唤回（0.7.3）============
+	/* ============ 隐藏时滑到最近边缘 + 悬停唤回（本轮功能，默认关闭滑行）============
 	 * 用户原话："为了防止按键失效，用户找不回脚本，现在再给它加一项动画，隐藏动画播放时
 	 * 它同时会丝滑移动到画面边缘，此后用户把鼠标移动到悬浮球消失的位置停留超过一定时间
 	 * 它就会显现，注意显现时并不需要自动回到隐藏前的位置。"
@@ -4278,7 +4277,10 @@
 	};
 	const ballReveal = {
 		armed: false, cx: 0, cy: 0, timer: null, since: 0, inside: false,
-		listening: false, hovers: 0, reveals: 0, cancels: 0, armedAt: 0, revealedAt: 0, disarmedBy: ''
+		listening: false, hovers: 0, reveals: 0, cancels: 0, armedAt: 0, revealedAt: 0, disarmedBy: '',
+		/* 消失位置的点击 / 拖动交互（球 display:none，实体事件收不到，只能走 window/document 捕获） */
+		press: null, pointerListening: false, clicks: 0, drags: 0, dragMoves: 0,
+		lastAction: '', lastReason: '', lastAt: 0, dragTrack: null
 	};
 
 	/** 只读"缩放"，忽略位移：分裂姿势期间位置在 translate 属性上，computed transform 里只有 scale。 */
@@ -4372,6 +4374,15 @@
 	}
 	/** 隐藏结束：无论定时器有没有跑完，坐标必须落在边缘（后台节流/标签页切走都不许半途而废）。 */
 	function finishEdgeGlide() {
+		if (!edgeGlideEnabled()) {
+			/* 关闭：只收口定时器/标志，绝不改坐标、绝不落盘、绝不写 translate 通道。 */
+			if (edgeGlide.timer) { clearTimeout(edgeGlide.timer); edgeGlide.timer = null; }
+			edgeGlide.token++;
+			edgeGlide.active = false;
+			edgeGlide.tx = edgeGlide.ty = null;
+			joinBallPose();
+			return;
+		}
 		if (edgeGlide.tx != null) {
 			hudState.x = edgeGlide.tx;
 			hudState.y = edgeGlide.ty;
@@ -4381,10 +4392,23 @@
 		if (wasActive) {
 			edgeGlide.doneAt = now();
 			writeBallTranslate();
+			saveHudState();              // 开关打开时：新坐标落盘（刷新/重载后还在边缘）
 		}
 	}
+	function edgeGlideEnabled() { return !!ballVisTune.edgeGlide; }
 	function startEdgeGlide() {
 		cancelEdgeGlide();
+		if (!edgeGlideEnabled()) {
+			/* 关闭时只做无副作用收口：不改 hudState.x/y、不落盘、不写 translate 通道，
+			 * 也不设 tx/ty —— 于是 finishEdgeGlide() 不会改坐标，球严格**原地**消失。 */
+			edgeGlide.skipped = 'disabled';
+			edgeGlide.last = null;
+			edgeGlide.track = [];
+			edgeGlide.steps = 0;
+			edgeGlide.moved = 0;
+			traceAnim('skipped-writer', { family: 'edge-glide', reason: 'disabled' });
+			return false;
+		}
 		if (!hud || !hudBall) return false;
 		const target = nearestEdgeAnchor();
 		const dx = target.x - hudState.x, dy = target.y - hudState.y;
@@ -4472,21 +4496,25 @@
 		const was = ballReveal.armed;
 		ballReveal.armed = false;
 		ballReveal.inside = false;
+		/* 拖动接管时 press 还要继续驱动 move/up —— 只清"热区/计时器"，别把按下状态也清掉。 */
+		if (String(reason || '') !== 'drag-takeover') ballReveal.press = null;
 		cancelRevealTimer();
 		if (was) {
 			ballReveal.disarmedBy = String(reason || 'disarm');
 			traceAnim('cancel', { family: 'reveal', name: 'zone', reason: ballReveal.disarmedBy });
 		}
 	}
-	/** 只注册一次；不插可见 DOM、不碰默认行为（passive，命中也不 preventDefault）。 */
-	function ensureRevealPointer() {
-		if (ballReveal.listening) return;
-		try {
-			document.addEventListener('pointermove', onRevealPointerMove, { passive: true });
-			ballReveal.listening = true;
-		} catch (e) { /* 个别沙箱没有 document.addEventListener：唤回退化成 __TTN__.revealBall() 手动调用 */ }
-	}
 	function onRevealPointerMove(ev) {
+		const p = ballReveal.press;
+		if (p && p.key === revealPointerKey(ev)) {
+			const dx = ev.clientX - p.sx, dy = ev.clientY - p.sy;
+			if (!p.dragging && Math.abs(dx) + Math.abs(dy) > REVEAL_DRAG_THRESHOLD) {
+				p.dragging = true;
+				p.takeover = revealStartDrag('drag', ev);
+				if (!p.takeover) { ballReveal.press = null; return; }
+			}
+			if (p.dragging && p.takeover) { revealMoveDrag(ev); return; }
+		}
 		if (!ballReveal.armed) return;
 		if (!hudState.ballHidden || hudState.hidden || !CFG.hud) { disarmRevealZone('state-changed'); return; }
 		const x = ev && ev.clientX, y = ev && ev.clientY;
@@ -4496,12 +4524,12 @@
 		const inside = Math.abs(x - ballReveal.cx) <= half && Math.abs(y - ballReveal.cy) <= half;
 		if (!inside) {
 			ballReveal.inside = false;
-			cancelRevealTimer();               // 移出热区 → 立刻取消计时
+			cancelRevealTimer();           // 移出热区 → 立刻取消计时
 			return;
 		}
 		ballReveal.inside = true;
 		ballReveal.hovers++;
-		if (ballReveal.timer) return;          // 已经在计时：热区内小幅移动不重新计时（"停留"语义）
+		if (ballReveal.timer) return;      // 已经在计时：热区内小幅移动不重新计时（"停留"语义）
 		const dwell = parseFloat(REVEAL.dwell);
 		ballReveal.since = now();
 		ballReveal.timer = setTimeout(function () {
@@ -4523,6 +4551,215 @@
 		});
 		startBallShow();                        // 走既有出现动画（先长大、再淡入发光）
 		return true;
+	}
+
+	/* ---------------- 消失位置的点击 / 拖动交互 ----------------
+	 * 用户："球只是看不见了，但和鼠标的交互还在。"
+	 *   · 点击（按下+松开位移 ≤4px）→ 立即显现 + **展开面板**（不等 600ms dwell）；
+	 *   · 拖动（按下后移动 >4px）→ 立即显现（球态）+ 跟手移动 + 松手保存/惯性。
+	 *
+	 * 事件通道：球此时 display:none，installHudDrag() 的 el.contains(ev.target) 判定不到；
+	 * 所以 window + document **捕获阶段**同时监听 pointerdown + mousedown 双通道
+	 * （聊天扩展会 preventDefault 字母/指针事件），按 pointerId 去重，不插可见 DOM、
+	 * 不 preventDefault 无关事件。
+	 */
+	const REVEAL_DRAG_THRESHOLD = 4;
+	function revealPointerId(ev) {
+		const p = ev && ev.pointerId;
+		return (p != null && isFinite(p)) ? p : 'mouse';
+	}
+	function revealPointerKey(ev) {
+		return String(revealPointerId(ev));      // pointerdown 与紧随的 mousedown 同 id → 去重
+	}
+	function revealInZone(x, y) {
+		const zone = parseFloat(REVEAL.zone);
+		const half = Math.max(8, (isFinite(zone) && zone > 0 ? zone : 56) / 2);
+		return Math.abs(x - ballReveal.cx) <= half && Math.abs(y - ballReveal.cy) <= half;
+	}
+	function revealInteractionGuard() {
+		return !!(ballReveal.armed && hudState.ballHidden && !hudState.hidden && CFG.hud &&
+			!ballVisAnimating() && typeof now === 'function');
+	}
+	function revealDisarmAll(reason) {
+		disarmRevealZone(reason);          // 清掉热区 + dwell 计时器
+		cancelRevealTimer();
+		ballReveal.press = null;
+	}
+	/** 原子显现：清掉隐藏内联、落到"可见静止态"，再交给点击/拖动继续。
+	 *  选的是 ballVisFinishShow() 等价路径（不是一段短出现动画）——当拍可见，
+	 *  紧接着展开面板 / 拖动都不会有半透明中间帧。 */
+	function revealShowAtomic(reason) {
+		if (!hud || !hudBall) ensureHud();
+		if (!hud || !hudBall) return false;
+		ballReveal.reveals++;
+		ballReveal.revealedAt = now();
+		ballReveal.lastReason = String(reason || '');
+		ballReveal.lastAt = ballReveal.revealedAt;
+		traceAnim('create', {
+			family: 'reveal', name: 'show-atomic', reason: String(reason || ''),
+			x: Math.round(hudState.x), y: Math.round(hudState.y)
+		});
+		hudState.hidden = false;
+		hudState.ball = true;
+		hudState.ballHidden = false;
+		hudState.ballHiddenFromPanel = false;
+		ballVis.phase = 'idle';
+		ballVis.pendingHide = false;
+		ballVis.restoreToPanel = false;
+		ballVisStopTimer();
+		ballVisCancelAnims();
+		joinBallPose();
+		ballVisClearShownInline();
+		ballVisSetClass(false);
+		if (hud) { hud.style.display = 'none'; hud.style.opacity = '0'; }
+		if (hudBall) { hudBall.style.display = 'flex'; hudBall.style.opacity = '1'; }
+		const dot = hud && hud.querySelector('#ttn-dot');
+		if (dot) dot.style.opacity = '';
+		saveHudState();                    // 显现即写盘（ballHidden=false）
+		applyHudVisibility(false);
+		applyAnchorNow();                  // 落静止态姿势（无多余 scale）
+		refreshHud();                      // 颜色/光晕回到当前状态
+		clampHud();
+		return true;
+	}
+	/** 点击：立即显现 + 展开面板（无论隐藏前是球还是面板）。 */
+	function revealOpenPanel(reason) {
+		if (!revealShowAtomic(reason)) return false;
+		ballReveal.clicks++;
+		ballReveal.lastAction = 'click-panel';
+		hudState.ball = false;
+		hudState.ballHidden = false;
+		hudState.ballHiddenFromPanel = false;
+		saveHudState();                    // 面板展开态写盘
+		hudAnimate(false);                // 走既有展开路径：面板可见、状态自洽
+		/* 沙盒/无 WAAPI 环境下 hudAnimate 可能没建成动画 —— 立刻收口到展开终态，
+		 * 保证"当拍可见面板"，也保证状态与 display 一致。 */
+		try { finishHudAnim(); } catch (e) {}
+		traceAnim('create', { family: 'reveal', name: 'click-panel', reason: String(reason || ''), ball: hudState.ball });
+		return true;
+	}
+	/** 拖动：立即显现（球态）+ 跟手；松手走既有惯性/存档路径。 */
+	function revealStartDrag(reason, ev) {
+		if (!revealInteractionGuard()) { disarmRevealZone('state-changed'); return false; }
+		cancelRevealTimer();               // 拖动优先于 600ms dwell
+		disarmRevealZone('drag-takeover');  // 显现后立刻清掉热区与 dwell 计时器（保留 press 驱动 move/up）
+		if (!revealShowAtomic(reason)) return false;
+		ballReveal.drags++;
+		ballReveal.lastAction = 'drag-ball';
+		hudState.ball = true;
+		hudState.ballHidden = false;
+		hudState.ballHiddenFromPanel = false;
+		cancelGlide();
+		saveHudState();
+		ballReveal.dragTrack = [{ x: hudState.x, y: hudState.y, t: now() }];
+		traceAnim('drag-start', { family: 'reveal', name: 'drag-takeover', reason: String(reason || ''), pointerId: revealPointerId(ev) });
+		return true;
+	}
+	function revealMoveDrag(ev) {
+		const p = ballReveal.press;
+		if (!p || !p.dragging || !p.takeover) return;
+		if (hudState.hidden || !CFG.hud) { ballReveal.press = null; ballReveal.dragTrack = null; return; }
+		const dx = ev.clientX - p.sx, dy = ev.clientY - p.sy;
+		hudState.x = p.ox + dx;
+		hudState.y = p.oy + dy;
+		clampHud(true);                    // 跟手（瞬时，不走回弹）
+		ballReveal.dragMoves++;
+		if (!ballReveal.dragTrack) ballReveal.dragTrack = [];
+		ballReveal.dragTrack.push({ x: hudState.x, y: hudState.y, t: now() });
+		if (ballReveal.dragTrack.length > 12) ballReveal.dragTrack.shift();
+	}
+	function revealEndDrag(ev) {
+		const p = ballReveal.press;
+		if (!p) return;
+		const wasDrag = p.dragging && p.takeover;
+		ballReveal.press = null;
+		if (!wasDrag) return;
+		if (ballReveal.dragTrack) ballReveal.dragTrack.push({ x: hudState.x, y: hudState.y, t: now() });
+		let v = null;
+		try { v = throwVelocity(ballReveal.dragTrack, now()); } catch (e) {}
+		if (v && ev && ev.type !== 'pointercancel') {
+			traceAnim('throw-check', { family: 'reveal', name: 'drag-release', hasVelocity: true });
+			throwHud(v.vx, v.vy);         // 既有惯性路径（内部会写盘）
+		} else {
+			saveHudState();               // 轻放：直接落盘
+		}
+		ballReveal.dragTrack = null;
+		/* 不许残留 class/标志：这条路径没有加 .ttn-drag / __ttnDragging，
+		 * 但顺手清一次，防止并发的 installHudDrag 状态被遗留在球上。 */
+		try { if (hudBall) { hudBall.classList.remove('ttn-drag'); hudBall.__ttnDragging = false; } } catch (e) {}
+		try { if (hud) { hud.classList.remove('ttn-drag'); hud.__ttnDragging = false; } } catch (e) {}
+		activeDrag = null;
+		traceAnim('cancel', { family: 'reveal', name: 'drag-end', x: Math.round(hudState.x), y: Math.round(hudState.y) });
+	}
+	function onRevealPointerDown(ev) {
+		if (!ballReveal.armed) return;
+		if (!hudState.ballHidden || hudState.hidden || !CFG.hud || ballVisAnimating()) {
+			/* hidden:true 或状态已变：既不点击也不拖动，热区作废（与悬停唤回同一套守卫）。 */
+			if (!hudState.ballHidden || hudState.hidden || !CFG.hud) disarmRevealZone('state-changed');
+			return;
+		}
+		const x = ev && ev.clientX, y = ev && ev.clientY;
+		if (typeof x !== 'number' || typeof y !== 'number' || !isFinite(x) || !isFinite(y)) return;
+		if (!revealInZone(x, y)) return;
+		const key = revealPointerKey(ev);
+		const p0 = ballReveal.press;
+		if (p0 && (now() - p0.at) < 700 &&
+			(p0.key === key || (Math.abs(x - p0.sx) <= 4 && Math.abs(y - p0.sy) <= 4))) {
+			return;                        // pointerdown + mousedown 双通道去重（按 pointerId + 同位置短窗口）
+		}
+		cancelRevealTimer();               // 点击/拖动优先于 600ms dwell
+		ballReveal.press = {
+			key: key, pointerId: revealPointerId(ev), at: now(),
+			sx: x, sy: y, ox: hudState.x, oy: hudState.y,
+			dragging: false, takeover: false, reason: (ev && ev.type) || 'pointerdown'
+		};
+		traceAnim('create', { family: 'reveal', name: 'press', pointerId: key, x: Math.round(x), y: Math.round(y) });
+	}
+	function onRevealPointerUp(ev) {
+		const p = ballReveal.press;
+		if (!p || p.key !== revealPointerKey(ev)) return;
+		if (hudState.hidden || !CFG.hud) { ballReveal.press = null; return; }
+		if (p.dragging) { revealEndDrag(ev); return; }
+		/* 位移 ≤4px 的点击：立即显现 + 展开面板（400ms 就松手也算点击，不误走 dwell）。 */
+		const dx = ev.clientX - p.sx, dy = ev.clientY - p.sy;
+		if (Math.abs(dx) + Math.abs(dy) > REVEAL_DRAG_THRESHOLD) { ballReveal.press = null; return; }
+		ballReveal.press = null;
+		if (!revealInteractionGuard()) { disarmRevealZone('state-changed'); return; }
+		revealDisarmAll('click');          // 先清热区与 dwell 计时器
+		revealOpenPanel('click');
+	}
+	function onRevealPointerCancel(ev) {
+		const p = ballReveal.press;
+		if (!p || p.key !== revealPointerKey(ev)) return;
+		if (p.dragging) revealEndDrag(ev);
+		else ballReveal.press = null;
+	}
+	/** 只注册一次：window + document 捕获阶段，pointer + mouse 双通道。 */
+	function ensureRevealPointer() {
+		if (!ballReveal.listening) {
+			try {
+				document.addEventListener('pointermove', onRevealPointerMove, { passive: true });
+				ballReveal.listening = true;
+			} catch (e) { /* 个别沙箱没有 document.addEventListener：唤回退化成 __TTN__.revealBall() 手动调用 */ }
+		}
+		if (!ballReveal.pointerListening) {
+			const downTypes = ['pointerdown', 'mousedown'];
+			const moveTypes = ['pointermove', 'mousemove'];
+			const upTypes = ['pointerup', 'mouseup'];
+			const cancelTypes = ['pointercancel'];
+			const add = function (target, type, fn) {
+				try { target.addEventListener(type, fn, true); } catch (e) {}
+			};
+			[window, document].forEach(function (target) {
+				downTypes.forEach(function (t) { add(target, t, onRevealPointerDown); });
+				upTypes.forEach(function (t) { add(target, t, onRevealPointerUp); });
+				cancelTypes.forEach(function (t) { add(target, t, onRevealPointerCancel); });
+			});
+			/* move：window 捕获 + document 的 passive 监听（ensureRevealPointer 已注册），
+			 * 不再往 document 捕获重复挂一次 —— 否则一次 pointermove 会被处理两遍。 */
+			moveTypes.forEach(function (t) { add(window, t, onRevealPointerMove); });
+			ballReveal.pointerListening = true;
+		}
 	}
 
 	/* ==================== 悬浮球隐藏 / 显示（按 G） ====================
@@ -4564,6 +4801,23 @@
 	}
 	function ballOpacityOf(el) { return parseFloat(cssOf(el, 'opacity')) || 0; }
 	function ballShadowOf(el) { return cssOf(el, 'boxShadow') || 'none'; }
+	/** 球自身 transform / opacity 的**实时 computed 值**（含正在飞的 WAAPI 输出）。
+	 *  反向必须先快照它：startBallShow() 写下的内联姿势是"长大动画的起点"（scale 0 / opacity 0），
+	 *  showing-glow 段只动 filter + 发光/文字，一旦撤销动画，computed 会立刻回落到那份陈旧内联值
+	 *  —— 这正是"发光阶段按 G 球闪一下"的真因。 */
+	function ballLivePose() {
+		if (!hudBall) return { ballT: ballVisPose(1), opacity: 1 };
+		const t = currentTransform(hudBall, ballVisPose(1));
+		let o;
+		try { o = parseFloat(getComputedStyle(hudBall).opacity); } catch (e) {}
+		return { ballT: t, opacity: (o != null && isFinite(o)) ? o : 1 };
+	}
+	/** 把实时姿势钉成内联值：撤销动画后不会回落到旧起点（配合 .ttn-ballvis 无 transition）。 */
+	function ballWritePoseInline(pose) {
+		if (!hudBall || !pose) return;
+		try { hudBall.style.transform = pose.ballT; } catch (e) {}
+		try { hudBall.style.opacity = String(pose.opacity); } catch (e) {}
+	}
 	/** 把 box-shadow 列表的每个颜色替换成完全透明，长度/形状不变 → WAAPI 可插值 */
 	function transparentShadow(shadow) {
 		const src = String(shadow || '').trim();
@@ -4716,14 +4970,14 @@
 		ballVis.pendingHide = false;
 		hudState.ball = true;
 		hudState.ballHidden = true;
-		finishEdgeGlide();         // 0.7.3：无论滑行跑到哪一步，坐标都必须落在边缘（再写盘）
+		finishEdgeGlide();         // 开关打开时：坐标必须落在边缘；关闭时只做无副作用收口
 		saveHudState();
 		ballVisWriteHiddenInline();
 		ballVisSetClass(false);
 		if (hud) { hud.style.display = 'none'; hud.style.opacity = '0'; }
 		if (hudBall) hudBall.style.display = 'none';
 		ballVis.debug.hiddenAt = now();
-		armRevealZone();           // 0.7.3：在"球消失的位置"注册热区，停留即可唤回
+		armRevealZone();           // 在"球消失的位置"注册热区，停留/点击/拖动都能唤回
 	}
 	function startBallHide(handoffAt) {
 		if (!hud || !hudBall) return;
@@ -4766,7 +5020,7 @@
 			return;
 		}
 		ballVisSetClass(true);
-		/* 0.7.3：隐藏动画一开拍，同时把球丝滑送到最近的屏幕边缘（与变暗/缩小并行，不是串行）。
+		/* 开关打开时：隐藏动画一开拍，同时把球丝滑送到最近的屏幕边缘（与变暗/缩小并行，不是串行）。
 		 * 必须放在 ballVisSetClass(true) 之后：那时 transform 上的 CSS 过渡已被压掉，
 		 * 换姿势（位置挪到独立 translate 通道）才不会自己跑一段 280ms 过渡。 */
 		startEdgeGlide();
@@ -4825,7 +5079,7 @@
 		if (!hud || !hudBall) return;
 		ballVisStopTimer();
 		ballVisCancelAnims();
-		cancelEdgeGlide();          // 0.7.3：已经在往回走，别继续往边缘滑
+		cancelEdgeGlide();          // 已经在往回走，别继续往边缘滑
 		joinBallPose();             // 位置收回 transform，下面写整条姿势才不会被叠加两次
 		disarmRevealZone('show');   // 显现后清掉热区与计时器（下一次按 G 再重新建立）
 		ballVis.restoreToPanel = !!hudState.ballHiddenFromPanel;
@@ -4920,23 +5174,28 @@
 	/** 隐藏/显示动画途中再按 G：先读 live，再 cancel，再按新方向反向接着走。 */
 	function reverseBallVisToShow() {
 		const prev = ballVis.phase;
+		/* 顺序铁律：先把**所有**实时值（含球自身 transform/opacity）读全，再动姿势/取消动画。
+		 * 尤其是 settleSplitPose() 会把位置并回 transform —— 它会覆盖内联 transform，
+		 * 所以必须在它之前把 grow/shrink 动画正在渲染的实时缩放也读下来。 */
 		const live = ballVisLive();
-		/* 0.7.3：若正滑向边缘，先把实时姿势收口（停滑行 + 位置并回 transform），再从这份值反向 */
-		const fromT = settleSplitPose() || currentTransform(hudBall, ballVisPose(0));
+		const pose = ballLivePose();
+		const fromT = settleSplitPose() || pose.ballT;
 		ballVis.restoreToPanel = !!hudState.ballHiddenFromPanel;
-		ballVisCancelKeepClass();
+		ballVisCancelKeepClass();              // 保留 .ttn-ballvis（transition:none）直到整段反向结束
 		hudState.ball = true;
 		hudState.ballHidden = false;
 		saveHudState();
+		/* 把实时姿势钉成内联：cancel 之后 computed 不再回落到旧起点，按 G 那一帧零突变。 */
+		ballWritePoseInline({ ballT: fromT, opacity: pose.opacity });
 		if (prev === 'hiding-shrink') {
 			const fromF = live.filter || BALLVIS.DIM_FINAL;
 			if (hudBall.style.display === 'none') hudBall.style.display = 'flex';
-			try { hudBall.style.transform = fromT; hudBall.style.filter = fromF; hudBall.style.boxShadow = ''; } catch (e) {}
+			try { hudBall.style.filter = fromF; hudBall.style.boxShadow = ''; } catch (e) {}
 			ballVis.phase = 'showing-grow';
 			ballVis.debug = { growStartedAt: now(), glowInStartedAt: 0 };
 			const toOpacity = (ballVis.saved && ballVis.saved.opacity != null) ? ballVis.saved.opacity : 1;
 			const a = ballVisAnimate(hudBall, [
-				{ transform: fromT, opacity: live.opacity != null ? live.opacity : 1 },
+				{ transform: fromT, opacity: pose.opacity },
 				{ transform: ballVisPose(1), opacity: toOpacity }
 			], ballVisDur(BALLVIS.GROW));
 			if (!a) { ballVisFinishShow(); return; }
@@ -4953,27 +5212,36 @@
 	}
 	function reverseBallVisToHide() {
 		const prev = ballVis.phase;
+		/* 先快照 live 再 cancel —— 而且 live 必须包含球自身的 transform/opacity。
+		 * 修前 showing-glow 反向时这两条是硬切：内联仍是 startBallShow() 写的
+		 * scale(0)/opacity:0，撤销 fill:both 的 grow 动画后 computed 立刻回落；
+		 * 99% 实测 opacity 0.999986→0、transform scale 0→1（详见 CHANGELOG 0.7.2）。 */
 		const live = ballVisLive();
-		const fromT = settleSplitPose() || currentTransform(hudBall, ballVisPose(1));
-		ballVisCancelKeepClass();
+		const pose = ballLivePose();
+		const fromT = settleSplitPose() || pose.ballT;
+		ballVisCancelKeepClass();              // 整段反向期间 .ttn-ballvis 保持有效（transition:none）
 		hudState.ball = true;
 		hudState.ballHidden = true;
 		saveHudState();
+		/* 把实时姿势钉成内联后再写 filter/行 opacity：按 G 那一帧任何属性都不许突变。 */
+		ballWritePoseInline({ ballT: fromT, opacity: pose.opacity });
 		if (prev === 'showing-grow') {
-			/* 发光/文字仍是 0，直接反向缩回。 */
+			/* 发光/文字仍是 0，直接反向缩回：transform 从实时缩放走、opacity 从实时值走到 0。 */
 			const fromF = live.filter || BALLVIS.DIM_FINAL;
-			try { hudBall.style.transform = fromT; hudBall.style.filter = fromF; hudBall.style.boxShadow = ''; } catch (e) {}
+			try { hudBall.style.filter = fromF; hudBall.style.boxShadow = ''; } catch (e) {}
 			ballVis.phase = 'hiding-shrink';
 			ballVis.debug = { glowStartedAt: 0, shrinkStartedAt: now() };
 			const a = ballVisAnimate(hudBall, [
-				{ transform: fromT, filter: fromF, opacity: live.opacity != null ? live.opacity : 1 },
+				{ transform: fromT, filter: fromF, opacity: pose.opacity },
 				{ transform: ballVisPose(0), filter: BALLVIS.DIM_FINAL, opacity: 0 }
 			], ballVisDur(BALLVIS.SHRINK));
 			if (!a) { ballVisFinalHidden(); return; }
 			ballVis.timer = setTimeout(ballVisFinalHidden, ballVisDur(BALLVIS.SHRINK));
 			return;
 		}
-		/* prev === 'showing-glow'：先反向淡出（filter 亮→中暗），然后走正常 shrink。 */
+		/* prev === 'showing-glow'：球已经长到实时尺寸、亮度正在淡入。
+		 * 反向的 hiding-glow 只淡出 filter / 发光 / 文字 —— transform 与 opacity 必须保持
+		 * 这份实时值不动，直到 ballVisGlowDone() 进入 hiding-shrink 才从它接着缩到 0。 */
 		try { hudBall.style.filter = live.filter || BALLVIS.DIM_MID; hudBall.style.boxShadow = ''; } catch (e) {}
 		Array.prototype.forEach.call(ballRowEls(), function (el, i) {
 			if (live.rows[i] != null) el.style.opacity = String(live.rows[i]);
@@ -4997,7 +5265,7 @@
 			return;
 		}
 		if (hudState.hidden) {
-			/* 0.7.3 修复（用户实测："装了 0.7.2 按 G 还是回不来"）：
+			/* 安全网修复（用户实测："装了 0.7.2 按 G 还是回不来"）：
 			 * 真因就在这里 —— 整块 HUD 被 Ctrl+Shift+L 关掉时(hudState.hidden===true)，
 			 * 按 G 走的是这个分支：只翻转 ballHidden、动一下 hudState 就 return，
 			 * **从来没有调用 setHudHidden(false)**，屏幕上自然一动不动；
@@ -5116,7 +5384,7 @@
 	}
 
 	function setHudHidden(on) {
-		/* 0.7.3：只有**真的**从隐藏变显示（或反过来）才动状态机 —— 0.7.2 把"解除 ballHidden"
+		/* 只有**真的**从隐藏变显示（或反过来）才动状态机 —— 0.7.2 把"解除 ballHidden"
 		 * 放在了这句早退**之前**，于是"本来就显示着"时按 Ctrl+Shift+L 也会把正在跑的
 		 * 隐藏动画整个撤掉（no-instant-land-during-ballvis 这条回归就是这么红的：
 		 * 动画被 cancel，currentTime 变 null）。 */
@@ -5126,7 +5394,7 @@
 		 * 之后全局显隐绝不能把"只藏球"的球偷偷显示回来。 */
 		if (ballVisAnimating()) {
 			const wasHiding = ballVis.phase.indexOf('hiding') === 0;
-			cancelEdgeGlide();          // 0.7.3：全局显隐接管，滑行到此为止
+			cancelEdgeGlide();          // 全局显隐接管，滑行到此为止
 			ballVisCancel();
 			ballVis.phase = 'idle';
 			ballVis.pendingHide = false;
@@ -5139,7 +5407,7 @@
 		 * Ctrl+Shift+L 会变成「显示了但屏幕上什么都没有」，看起来像脚本坏了。
 		 * 放在状态机收口**之后**，新播的球出现动画才不会被上面那段又撤一次。 */
 		if (!on) {
-			disarmRevealZone('hud-shown');       // 0.7.3：整块 HUD 回来时球会自己出现，热区作废
+			disarmRevealZone('hud-shown');       // 整块 HUD 回来时球会自己出现，热区作废
 			if (hudState.ballHidden) {
 				hudState.ballHidden = false;
 				hudState.ballHiddenFromPanel = false;
@@ -5147,7 +5415,7 @@
 				try { if (typeof startBallShow === 'function') startBallShow(); } catch (e) {}
 			}
 		} else {
-			disarmRevealZone('hud-hidden');      // 0.7.3：整块 HUD 关着时不做悬停唤回
+			disarmRevealZone('hud-hidden');      // 整块 HUD 关着时不做悬停唤回
 		}
 		closeLangMenu();
 		hideTip();
@@ -5781,7 +6049,11 @@
 		trace: function (n) { const list = animTrace.slice(-(Math.max(1, n || 30))); try { console.log('[TTN] animTrace', list); } catch (e) {} return list; },
 		_animTrace: animTrace,       // 测试/调试：环形缓冲（最多 240 条）
 		_hudTint: hudTint,           // 测试/调试：当前分级色
-		ballVis: ballVisTune,        // 调试：ballVis.slow 默认 2.7，设 1 恢复隐藏/显示原速
+		ballVis: ballVisTune,        // 调试：ballVis.slow 默认 1；edgeGlide 默认 false（见下）
+		/* 隐藏时滑到边缘的开关：默认 false、可写、不写盘。
+		 * 控制台 __TTN__.edgeGlide = true 即可恢复隐藏滑行；= false 恢复原地消失。 */
+		get edgeGlide() { return !!ballVisTune.edgeGlide; },
+		set edgeGlide(on) { ballVisTune.edgeGlide = !!on; },
 		_ballVisDur: ballVisDur,
 		clampHud: clampHud,
 		refreshHud: refreshHud,      // 测试/调试：手动跑一次刷新（隐藏保持性回归用）
@@ -5812,13 +6084,19 @@
 		_ballVisFinishShow: ballVisFinishShow,    // 测试/手动驱动：淡入结束
 		_startBallHide: startBallHide,
 		_startBallShow: startBallShow,
-		/* 0.7.3：隐藏滑到边缘 + 悬停唤回（安全网） */
+		/* 隐藏滑到边缘（默认关） + 消失位置交互（安全网） */
 		reveal: REVEAL,                          // 调试/可调：{ zone: 56, dwell: 600 }（不写盘）
 		_reveal: ballReveal,                     // 测试/调试：热区状态、hovers/reveals/cancels 计数
 		_revealArm: armRevealZone,               // 测试/调试：手动建立热区
 		_revealDisarm: disarmRevealZone,         // 测试/调试：手动撤销热区
-		_revealMove: function (x, y) { onRevealPointerMove({ clientX: x, clientY: y }); },  // 测试/调试：喂一次指针位置
 		_revealBall: revealBall,                 // 测试/调试：手动触发一次唤回
+		_revealMove: function (x, y) { onRevealPointerMove({ clientX: x, clientY: y, pointerId: 1 }); },
+		_revealDown: onRevealPointerDown,
+		_revealMoveGlobal: onRevealPointerMove,
+		_revealUp: onRevealPointerUp,
+		_revealCancel: onRevealPointerCancel,
+		_revealShowAtomic: revealShowAtomic,
+		_revealOpenPanel: revealOpenPanel,
 		_edgeGlide: edgeGlide,                   // 测试/调试：滑行状态机（active/tx/ty/dur/steps/skipped）
 		_edgeGlideDur: edgeGlideDur,             // 测试/调试：本次滑行时长（跟着隐藏动画走）
 		_startEdgeGlide: startEdgeGlide,         // 测试/调试：手动起跑
