@@ -3,7 +3,7 @@
 // @name:zh-CN   TankTrouble 网络优化
 // @name:ja      TankTrouble ネットワーク最適化
 // @namespace    tt.network.optimization
-// @version      0.7.1
+// @version      0.7.2
 // @description  Richer, more real-time and more accurate network display + real optimization (render-time smoothing, local authority, dead reckoning). No server, no network config, not a VPN.
 // @description:zh-CN 更丰富、更实时、更准确的网络情况显示 + 真正的网络优化（渲染期平滑 / 本地权威 / 静默外推）。不用服务器、不用改网络配置、不是加速器。
 // @author       L-Shy-P
@@ -38,7 +38,7 @@
 
 	if (window.__TTN__) return;
 
-	const VERSION = '0.7.1';
+	const VERSION = '0.7.2';
 	/* ==================== 动画证据通道（animTrace） ====================
 	 * 用户遇到"闪一下直接到终点"时，直接把 __TTN__.trace() 的输出发回来。
 	 * 每条记录：时间 / create|cancel|finish|preempt|skipped-writer / family / name /
@@ -125,6 +125,8 @@
 	}
 	// 变更日志：只记"人看得懂的行为变化"，方便回退时对照
 	const CHANGELOG = [
+	['0.7.2', '用户实测 HUD 完全消失（油猴显示已启用）：控制台实测 hudState={ball:true, hidden:true, ballHidden:true}。真因两条：① 前几轮给 G 加的 defaultPrevented 让位守卫，被聊天扩展的 document-capture keydown 触发后 G 彻底失效，藏起来的球再也叫不回来；② Ctrl+Shift+L 只切 hidden、不管 ballHidden，于是「显示 HUD」时屏幕上仍然什么都没有。修法：撤掉 G 的 defaultPrevented 守卫（我们本来就不 preventDefault，不影响别人）；setHudHidden(false) 时一并解除 ballHidden 并播放球的出现动画。'],
+	
 		['0.7.1', '修「装了 TankTrouble Color Lab 扩展后，游戏里的配色 / 涂装不生效」（用户实测）。实测方法：headless Chrome 157 + 真 WebSocket + 按 content.js 原文 1:1 复刻 Color Lab 的两处 prototype 补丁（① WebSocket.prototype.send 外面套一层，只处理 {"_typeId":39…}；② WebSocket.prototype.onmessage 换成链式访问器，get 返回 this.__ttOrigHandler、set 里把游戏的 handler 包一层再交给原生 setter），两种加载顺序各跑一遍。结论：TTN 自己的收发观测没坏（framesIn 108/109、framesOut 16、gapLog 107/108、netMetrics 延迟 36~46ms / 稳定度 84~89% 都有值，HUD 分级色 rgb(74,222,128) 不灰），**真正被卡住的是 Color Lab**：我们在 socket 实例上用 defineProperty 抢了 onmessage，把原型上那一层整块遮住 —— 游戏执行 ws.onmessage = h 时只命中我们的 setter，Color Lab 的 __ttOrigHandler 永远是 undefined，它的 onmessage 包装在游戏连接上被调用 **0 次**（顺序 A / B 都是 0，而同一个 socket 我们的帧计数一帧不少）。',
 			'修法：① 不再在实例上抢 onmessage，入帧观测完全靠 instrument 时自持的那条原生 addEventListener 监听（它不依赖游戏怎么注册、也不会顶掉别人）—— 实测修后 Color Lab 的 onmessage 包装在游戏连接上被调用 69 → 177 次（多出来的是我们自己的探测连接也一并在内），游戏自己的 handler 仍是每帧恰好一次（帧数 = handler 调用数 = 108/109，不双发）。② 出帧仍是**实例级**包装（绝不动 prototype，避免和别人的 prototype 包装互相覆盖），但每次发送时沿原型链现取下一个 send，于是 Color Lab 无论在我们之前还是之后包 prototype.send 都不会被旁路（实测它的 send 包装在游戏连接上被调用 19 次 = 16 次游戏发送 + 3 次我们的探测，与 framesOut=16 完全对齐，不丢不重）。③ 取函数失败才兜底，真正 call 出去的异常原样抛给调用方 —— 否则「发出去了但抛了错」会被我们吞掉再补发一次 = 真的重复发送（这个坑实测踩到过：framesOut 只 +10 而对方的包装被调 20 次）。',
 			'同时修掉 0.7.0 自身的两个真问题：① hookHealth() 引用了块级函数声明 WrappedWS（本文件是 strict mode，块里声明的函数在块外不可见）→ report().hooks.ws 永远返回 unknown、err 是「WrappedWS is not defined」；现在 WrappedWS/instrument 提到外层作用域，两种加载顺序实测都报 ttn。② Color Lab 在分享涂装时会开一条连 ttcl-share.wazzey.workers.dev 的 socket，而 classifyUrl 只看路径 → 它被当成 kind:other 的游戏连接参与竞争：把游戏帧流暂停 1 秒后实测 primaryConn() 直接变成那条分享连接，面板「线路 / 延迟 / 稳定度」全成了分享服务器的数字（稳定度从 88% 虚高到 99%），它的 130 个帧样本还把游戏的 gapLog 污染了（外来连接 gapLog=130 → 修后 0）；同一个原因还会让自建 ping 探测**连到第三方 worker 上**（实测探测目标从 ws://colorlab-share.test/.../share 变回 ws://eu-mp1.tanktrouble.com/.../game）。现在分类先判主机：不是 tanktrouble.com 一律 kind=foreign，只记 framesIn/framesOut、不进 gapLog/延迟/稳定度、不参与 primaryConn，report() 新增 excludedForeign（实测 MISSING → 1）。',
@@ -4751,7 +4753,9 @@
 	/** G：无修饰键、不 preventDefault、输入框内忽略；游戏自己也用 G 时两边各做各的。 */
 	function handleBallHiddenKey(ev) {
 		if (!ev || ev.code !== 'KeyG') return false;
-		if (ev.defaultPrevented) return false;      // 别的 mod/扩展已处理此键 → 不抢（防冲突）
+		/* 不要因 ev.defaultPrevented 就放弃：别的脚本（例如聊天扩展的
+		 * document-capture keydown）会给字母键 preventDefault，那样 G 就彻底失效了。
+		 * 我们本来也不 preventDefault，不会影响别人。 */
 		if (ev.ctrlKey || ev.shiftKey || ev.altKey || ev.metaKey) return false;
 		if (ev.repeat) return false;
 		if (isEditableTarget(ev.target)) return false;
@@ -4809,6 +4813,15 @@
 	}
 
 	function setHudHidden(on) {
+		/* 显示整块 HUD 时顺手解除「只藏球」状态：否则用户按过 G 之后，
+		 * Ctrl+Shift+L 会变成「显示了但屏幕上什么都没有」，看起来像脚本坏了。 */
+		if (!on && hudState.ballHidden) {
+			hudState.ballHidden = false;
+			hudState.ballHiddenFromPanel = false;
+			try { if (typeof startBallShow === 'function') startBallShow(); } catch (e) {}
+			try { saveHudState(); } catch (e) {}
+		}
+
 		if (hudState.hidden === !!on) return;
 		/* Ctrl+Shift+L 优先：若球正在隐藏/显示，先取消并把意图落成确定态，
 		 * 之后全局显隐绝不能把"只藏球"的球偷偷显示回来。 */
