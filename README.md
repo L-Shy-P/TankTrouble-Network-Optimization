@@ -4,7 +4,7 @@
 
 **Richer, more real-time and more accurate network display — plus real optimization.**
 
-[![version](https://img.shields.io/badge/version-0.7.1-blue)](https://raw.githubusercontent.com/L-Shy-P/TankTrouble-Network-Optimization/main/tanktrouble-netlab.user.js)
+[![version](https://img.shields.io/badge/version-0.7.3-blue)](https://raw.githubusercontent.com/L-Shy-P/TankTrouble-Network-Optimization/main/tanktrouble-netlab.user.js)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![platform](https://img.shields.io/badge/Tampermonkey-userscript-orange)](https://raw.githubusercontent.com/L-Shy-P/TankTrouble-Network-Optimization/main/tanktrouble-netlab.user.js)
 
@@ -43,6 +43,7 @@
 | **More real-time** · 更实时 | a dedicated **2-second ping probe** measures the real RTT (frame intervals are *not* latency) |
 | **More accurate** · 更准确 | real stalls (TCP head-of-line blocking) are told apart from lobby / between-rounds idle gaps |
 | **Real optimization** · 真优化 | render-time smoothing + local authority + dead reckoning, with a **live A/B switch** (⚡) |
+| **Never-lost safety net** · 找得回来 | hiding the ball (G) also glides it to the nearest screen edge; **hover that spot for 600 ms and it comes back** — even if every hotkey is eaten by another script |
 
 **No server, no network configuration, not a VPN.** A pure client-side Tampermonkey userscript —
 the game server sees exactly the same bytes as before.

@@ -1785,8 +1785,192 @@ ok(typeof T.trace === 'function' && Array.isArray(T._animTrace),
 ok(Array.isArray(T.report().animTrace),
 	'report() 带 animTrace 字段（用户遇到瞬变可直接把最近 40 条发回来）',
 	JSON.stringify({ animTrace: Array.isArray(T.report().animTrace), n: T.report().animTrace.length }));
+/* ================================================================
+ * [新增 0.7.3] 隐藏时滑到最近边缘 + 悬停唤回 + G 的兜底
+ *
+ * 用户实测（有控制台证据）：装了 0.7.2 按 G 还是回不来，只有手动把
+ * ballHidden / hidden 都置 false 再 reload 才有效；当时 hudState 实测为
+ * {ball:true, hidden:true, ballHidden:true}。
+ *
+ * 这里测纯逻辑（沙盒没有 WAAPI，隐藏会一步落到终态 —— 正好用来钉"坐标必须落在边缘"
+ * 这类终态断言；"滑行与动画同拍推进"由 _ui_harness.js 在真浏览器里钉时间验）。
+ * ================================================================ */
+console.log('\n[18] 隐藏滑到边缘 + 悬停唤回（0.7.3）');
+
+function edgeOfBall(T) {
+	/* 用 __TTN__.ballAt() 反算球到四边的距离，再取最小 */
+	const bp = T.ballAt();
+	const W = sandbox.innerWidth, H = sandbox.innerHeight, B = T.hudCache.BALL;
+	return { left: bp.x, right: W - (bp.x + B), top: bp.y, bottom: H - (bp.y + B), bp: bp };
+}
+function nearestEdgeOf(T) {
+	const d = edgeOfBall(T);
+	const min = Math.min(d.left, d.right, d.top, d.bottom);
+	const name = min === d.left ? 'left' : min === d.right ? 'right' : min === d.top ? 'top' : 'bottom';
+	return { name: name, dist: min, d: d };
+}
+/* ---- 回归 1：hide-glides-to-nearest-edge（落点 = 最近边缘 ±1px，四边各验一次） ---- */
+T.hudState.hidden = false; T.hudState.ball = true; T.hudState.ballHidden = false; T.hudState.ballHiddenFromPanel = false;
+T.setHud(true); T._finishHudAnim();
+const edgeCases = [
+	{ name: 'left', x: 40, y: 400 },
+	{ name: 'right', x: 1180, y: 400 },
+	{ name: 'top', x: 600, y: 40 },
+	{ name: 'bottom', x: 600, y: 740 }
+];
+const edgeResults = [];
+for (const cs of edgeCases) {
+	T.hudState.x = cs.x; T.hudState.y = cs.y;
+	const want = nearestEdgeOf(T);
+	T._startBallHide(0);                 // 沙盒无 animate → 立刻 ballVisFinalHidden()
+	const got = nearestEdgeOf(T);
+	edgeResults.push({
+		name: cs.name, wantEdge: want.name, dist: Math.round(want.dist * 10) / 10,
+		after: { x: Math.round(T.hudState.x * 10) / 10, y: Math.round(T.hudState.y * 10) / 10 },
+		edgeDist: Math.round(got.dist * 10) / 10, edge: got.name
+	});
+	T.hudState.ballHidden = false; T.hudState.ball = true; T._startBallShow(); T._ballVisFinishGrow(); T._ballVisFinishShow();
+}
+ok(edgeResults.every(r => r.wantEdge === r.name && Math.abs(r.edgeDist - 8) <= 1),
+	'hide-glides-to-nearest-edge：隐藏后球落在"最近的那条边"、到边 8px±1（四边各一次）',
+	JSON.stringify(edgeResults));
+ok(edgeResults.every(r => r.wantEdge === 'left' ? Math.abs(r.after.y - 400) <= 1
+	: r.wantEdge === 'right' ? Math.abs(r.after.y - 400) <= 1
+		: Math.abs(r.after.x - 600) <= 1),
+	'hide-glides-to-nearest-edge：只动一条轴，另一轴坐标严格保持不变（左右→y 不变；上下→x 不变）',
+	JSON.stringify(edgeResults.map(r => r.after)));
+/* 落点必须写盘（刷新/重载后还停在边缘） */
+{
+	T.hudState.x = 600; T.hudState.y = 740;
+	T._startBallHide(0);
+	const raw = sandbox.localStorage.getItem('ttn.hud.v4') || '';
+	const saved = JSON.parse(raw);
+	ok(Math.abs(saved.y - T.hudState.y) < 0.51 && Math.abs(saved.x - T.hudState.x) < 0.51,
+		'hide-glides-to-nearest-edge：新坐标写进 ttn.hud.v4（和 x/y/ball 同一个存档）',
+		JSON.stringify({ saved: saved, live: { x: T.hudState.x, y: T.hudState.y } }));
+	T.hudState.ballHidden = false; T.hudState.ball = true; T._startBallShow(); T._ballVisFinishShow();
+}
+/* 已经在边缘（<8px）→ 跳过滑行，别"抖一下" */
+{
+	T.hudState.x = 21; T.hudState.y = 400;         // 左边缘：球 left = 8
+	const glide = T._edgeGlide;
+	glide.skipped = '';
+	const started = T._startEdgeGlide();
+	ok(started === false && glide.skipped === 'already-at-edge' && glide.active === false,
+		'hide-glides-to-nearest-edge：球已经贴边（<8px）→ 跳过滑行（不白抖一下）',
+		JSON.stringify({ started: started, skipped: glide.skipped, active: glide.active, x: T.hudState.x }));
+}
+/* 时长：跟着隐藏动画走，必须落在 420~600ms 且短于隐藏动画总时长（同拍推进而不是串行等它播完） */
+{
+	const dur = T._edgeGlideDur();
+	const hideTotal = T._ballVisDur(430) + T._ballVisDur(220);
+	ok(dur >= 420 && dur <= 600 && dur < hideTotal,
+		'hide-glides-to-nearest-edge：滑行时长在 420~600ms 且短于隐藏动画（' + hideTotal + 'ms）→ 落点不拖到最后',
+		JSON.stringify({ glide: dur, hideTotal: hideTotal }));
+}
+/* ---- 回归 2：reveal-on-dwell（热区停留 → 原位显现；中途移开 → 不出现） ---- */
+T.hudState.hidden = false; T.hudState.ball = true; T.hudState.ballHidden = false; T.hudState.ballHiddenFromPanel = false;
+T.setHud(true); T._finishHudAnim();
+T.hudState.x = 600; T.hudState.y = 400;
+T._startBallHide(0);                                // 隐藏 + 滑行（终态落地）
+const hidX = T.hudState.x, hidY = T.hudState.y;
+ok(T._reveal.armed === true,
+	'reveal-on-dwell：隐藏完成后在"球消失的位置"注册了热区',
+	JSON.stringify({ armed: T._reveal.armed, cx: Math.round(T._reveal.cx), cy: Math.round(T._reveal.cy) }));
+ok(T._reveal.cx === Math.round(T.ballAt().x + T.hudCache.BALL / 2) &&
+	Math.abs(T._reveal.cx - (T.ballAt().x + T.hudCache.BALL / 2)) <= 1 &&
+	Math.abs(T._reveal.cy - (T.ballAt().y + T.hudCache.BALL / 2)) <= 1,
+	'reveal-on-dwell：热区中心 = 球心（56×56 的热区居中于球最后的位置）',
+	JSON.stringify({ cx: T._reveal.cx, cy: T._reveal.cy, ball: T.ballAt() }));
+ok(T.reveal && T.reveal.zone === 56 && T.reveal.dwell === 600,
+	'reveal-on-dwell：常量暴露在 __TTN__.reveal 上（{zone:56, dwell:600}）',
+	JSON.stringify(T.reveal));
+/* 移出热区 → 取消计时 */
+T._revealMove(T._reveal.cx, T._reveal.cy);
+const armedTimer = !!T._reveal.timer;
+T._revealMove(T._reveal.cx + 200, T._reveal.cy + 200);
+ok(armedTimer === true && T._reveal.timer === null && T._reveal.cancels >= 1 && T.hudState.ballHidden === true,
+	'reveal-on-dwell：进热区开始计时；**移出热区立刻取消计时**（球不出现）',
+	JSON.stringify({ armedTimer: armedTimer, timer: T._reveal.timer, cancels: T._reveal.cancels, hidden: T.hudState.ballHidden }));
+/* 停留够时长 → 真的走 600ms 的定时器（从挂着的定时器里取出那条来跑） */
+T._revealMove(T._reveal.cx, T._reveal.cy);
+const dwellTos = timeouts.filter(t => t.ms === 600);
+const dwellTo = dwellTos[dwellTos.length - 1];
+const revealsBefore = T._reveal.reveals;
+if (dwellTo) dwellTo.fn();
+const gBall = findEl(sandbox.document.documentElement, 'ttn-ball');
+ok(!!dwellTo && T._reveal.reveals === revealsBefore + 1 &&
+	T.hudState.ballHidden === false && !!gBall && gBall.style.display === 'flex' && T._reveal.armed === false,
+	'reveal-on-dwell：热区内停留 ' + (dwellTo ? dwellTo.ms : '?') + 'ms → 球显现（ballHidden=false、display=flex、走的是出现路径）',
+	JSON.stringify({ ms: dwellTo && dwellTo.ms, reveals: T._reveal.reveals, hidden: T.hudState.ballHidden, display: gBall && gBall.style.display, armed: T._reveal.armed }));
+/* ---- 回归 5：reveal-keeps-edge-position（唤回后就停在边缘，不回到隐藏前的位置） ---- */
+ok(Math.abs(T.hudState.x - hidX) <= 1 && Math.abs(T.hudState.y - hidY) <= 1 &&
+	Math.abs(T.hudState.y - 400) > 50,
+	'reveal-keeps-edge-position：唤回后坐标 = 边缘坐标，**不**回到隐藏前的位置（隐藏前 y=400）',
+	JSON.stringify({ now: { x: Math.round(T.hudState.x), y: Math.round(T.hudState.y) }, edge: { x: hidX, y: hidY }, before: { x: 600, y: 400 } }));
+/* ---- 回归 3：no-reveal-when-hud-hidden（整块 HUD 关着时不唤回） ---- */
+T.hudState.hidden = false; T.hudState.ball = true; T.hudState.ballHidden = false; T.hudState.ballHiddenFromPanel = false;
+T.setHud(true); T._finishHudAnim();
+T.hudState.x = 600; T.hudState.y = 400;
+T._startBallHide(0);
+T.setHudHidden(true);                               // Ctrl+Shift+L：整块 HUD 关掉
+const zoneX = T._reveal.cx, zoneY = T._reveal.cy;
+T._revealArm();                                     // 手动重建热区（模拟"隐藏球之后再关 HUD"）
+T._revealMove(zoneX, zoneY);
+const hiddenTimer = T._reveal.timer;
+ok(T._reveal.armed === false && hiddenTimer === null && T.hudState.ballHidden === true && T.hudState.hidden === true,
+	'no-reveal-when-hud-hidden：hudState.hidden=true 时停留**不**唤回（热区直接作废，球保持隐藏）',
+	JSON.stringify({ armed: T._reveal.armed, timer: hiddenTimer, ballHidden: T.hudState.ballHidden, hidden: T.hudState.hidden, by: T._reveal.disarmedBy }));
+/* ---- 回归 4：g-recovers-when-hud-hidden（0.7.2 的 bug：hidden+ballHidden 时 G 无效） ---- */
+T.hudState.hidden = true; T.hudState.ball = true; T.hudState.ballHidden = true; T.hudState.ballHiddenFromPanel = false;
+T._saveHudState();
+ok(T.hudState.hidden === true && T.hudState.ballHidden === true,
+	'g-recovers-when-hud-hidden：复现用户当时的实测状态 {ball:true, hidden:true, ballHidden:true}');
+const gFixEv = { code: 'KeyG', target: null };
+const gFixHandled = T._handleBallHiddenKey(gFixEv);
+const gFixBall = findEl(sandbox.document.documentElement, 'ttn-ball');
+ok(gFixHandled === true && T.hudState.hidden === false && T.hudState.ballHidden === false &&
+	!!gFixBall && gFixBall.style.display !== 'none',
+	'g-recovers-when-hud-hidden：按 G → hidden 变 false 且球出现（0.7.2 在这里只翻转 ballHidden，屏幕一动不动）',
+	JSON.stringify({ handled: gFixHandled, hidden: T.hudState.hidden, ballHidden: T.hudState.ballHidden, display: gFixBall && gFixBall.style.display }));
+/* 同一拍不重复播动画：G 只走一次出现路径（ballVis.phase 只有一个 showing-* 起点，不会 hiding↔showing 来回） */
+ok(T._ballVis.phase === 'showing-grow' || T._ballVis.phase === 'idle',
+	'g-recovers-when-hud-hidden：解除全局隐藏只播**一次**出现动画（不会刚显示又被反向隐藏）',
+	String(T._ballVis.phase));
+T._ballVisFinishGrow(); T._ballVisFinishShow();
+/* 再按一次 G：状态回到显示后，G 仍能正常把球藏起来（兜底不能把 G 弄坏） */
+const gAfter = T._handleBallHiddenKey({ code: 'KeyG', target: null });
+ok(gAfter === true && T.hudState.ballHidden === true && T.hudState.hidden === false,
+	'g-recovers-when-hud-hidden：恢复之后再按 G 仍能正常隐藏（兜底没有把 G 弄坏）',
+	JSON.stringify({ handled: gAfter, ballHidden: T.hudState.ballHidden, hidden: T.hudState.hidden }));
+T.hudState.ballHidden = false; T.hudState.ball = true; T._startBallShow(); T._ballVisFinishShow();
+/* setHudHidden 只在**真的**改变显隐时才动状态机：
+ * 0.7.2 把"解除 ballHidden"放在了 `if (hudState.hidden === !!on) return;` 之前，
+ * 于是"本来就显示着"时按 Ctrl+Shift+L 也会把已隐藏的球偷偷放出来，
+ * 更糟的是它会把正在跑的隐藏动画整个撤掉（浏览器回归在 0.7.2 上是红的：动画 cancel 后
+ * currentTime 变 null，整步抛异常）。 */
+{
+	T.hudState.hidden = false; T.hudState.ball = true; T.hudState.ballHidden = false;
+	T._startBallHide(0);                            // 先真的藏起来（沙盒里一步落终态）
+	T.hudState.hidden = false;
+	const beforeHidden = T.hudState.ballHidden;
+	const phaseBefore = T._ballVis.phase;
+	T.setHudHidden(false);                          // 状态没变（本来就显示着）→ 必须是空操作
+	ok(beforeHidden === true && T.hudState.ballHidden === true &&
+		T.hudState.hidden === false && phaseBefore === T._ballVis.phase,
+		'setHudHidden(false) 在"本来就显示着"时是空操作：不许把已隐藏的球偷偷放出来、也不许动球状态机',
+		JSON.stringify({ beforeHidden: beforeHidden, after: T.hudState.ballHidden, phase: T._ballVis.phase }));
+	/* 但真的从"隐藏"变"显示"时，仍然必须解除 ballHidden（0.7.2 的正确意图要保留） */
+	T.setHudHidden(true);
+	T.setHudHidden(false);
+	ok(T.hudState.hidden === false && T.hudState.ballHidden === false,
+		'setHudHidden(true→false) 真的改变了显隐时仍解除 ballHidden（「显示 HUD 就等于显示点什么」保留）',
+		JSON.stringify({ hidden: T.hudState.hidden, ballHidden: T.hudState.ballHidden }));
+	T._ballVisFinishGrow(); T._ballVisFinishShow();
+}
 /* 收尾：恢复测试前的状态，不影响后面的报告断言 */
 T.hudState.x = 8; T.hudState.y = 8; T.hudState.ball = false; T.hudState.ballHidden = false; T.hudState.ballHiddenFromPanel = false; T.hudState.hidden = false;
+T._revealDisarm('test-end');
 sandbox.localStorage.removeItem('ttn.hud.v4');
 
 /* ================================================================
