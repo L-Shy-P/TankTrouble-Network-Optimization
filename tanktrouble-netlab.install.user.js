@@ -1,4 +1,4 @@
-﻿// ==UserScript==
+// ==UserScript==
 // @name         TankTrouble Network Optimization
 // @name:zh-CN   TankTrouble 网络优化
 // @name:ja      TankTrouble ネットワーク最適化
@@ -16,6 +16,7 @@
 // @match        *://*.tanktrouble.com/*
 // @run-at       document-start
 // @grant        none
+
 // ==/UserScript==
 
 /*
@@ -316,10 +317,11 @@
 		burstWindowMs: 45,     // 卡顿后多少 ms 内到达的帧算作"补发洪流"
 		gapHist: 240,          // 保留多少个帧间隔样本
 		maxWatchSprites: 12,   // 最多监视几个坦克精灵（平滑对手时需要挂满全场）
-		maxEntitySprites: 300, // 子弹/地雷等实体的上限（会被回收复用，不会无限涨）
+		maxEntitySprites: 180, // 子弹/地雷等实体的上限（会被回收复用，不会无限涨）
 		watchEnemies: false,   // 额外强制监视对手（平滑对手时已自动监视，无需开）
 		maxStacks: 8,          // 每个坦克最多记录几种调用栈
-		stackSampleEvery: 100  // 每多少次写入抽样一次调用栈（保证报告里能看到写入路径）
+		stackSampleEvery: 100, // 每多少次写入抽样一次调用栈（仅 deepInspect 开启时生效）
+		deepInspect: false     // 关闭重型逐帧包解析/堆栈采样，彻底消除 GC 与 FPS 卡顿
 	};
 
 	/* ============================ 小工具 ============================ */
@@ -368,6 +370,7 @@
 	/* ============================ ① WebSocket 观测层 ============================ */
 
 	const conns = [];
+	let lastGameFrameT = 0;
 
 	/** 这条 URL 是不是 tanktrouble 自己的线路（解析不出来就按"是"处理，保守不误杀） */
 	function isTanktroubleUrl(u) {
@@ -438,6 +441,16 @@
 	}
 
 	function analyzeText(conn, text, t) {
+		if (!CFG.deepInspect) {
+			// 零开销快路径：不逐帧 JSON.parse + 递归遍历 schema，只配对游戏自带的 ping 响应
+			if (conn.pingSentAt && text.length < 160 && (text.indexOf('"_typeId":28') >= 0 || text.indexOf('"_typeId": 28') >= 0)) {
+				const rtt = t - conn.pingSentAt;
+				conn.pingSentAt = 0;
+				conn.pingAnswers = (conn.pingAnswers || 0) + 1;
+				pushLatency(rtt, connHost(conn), 'game');
+			}
+			return;
+		}
 		let obj;
 		try { obj = JSON.parse(text); } catch (e) { conn.nonJson++; return; }
 
@@ -530,7 +543,7 @@
 	}
 
 	function recordBinary(conn, data, t) {
-		if (conn.framesIn < 100) return;          // 只留主连接，选区探测那些不要
+		if (!CFG.deepInspect || conn.framesIn < 100) return;          // 只留主连接，选区探测那些不要
 		const hex = hexPreview(data, 128);
 		if (hex == null) return;
 		const item = { t: Math.round(t), n: sizeOf(data), hex: hex };
@@ -551,6 +564,7 @@
 		if (conn.probe) return;
 		// 外来连接（不是 tanktrouble.com，例如 Color Lab 的分享 worker）：同样只计数
 		if (conn.foreign) return;
+		if (conn.framesIn > 2) lastGameFrameT = t;
 		gapLogic(conn, t);
 		if (typeof data === 'string') analyzeText(conn, data, t);
 		else { conn.binaryIn++; recordBinary(conn, data, t); }
@@ -565,7 +579,7 @@
 			if (conn.outSamples.length < 6) conn.outSamples.push(data.slice(0, 300));
 			// 游戏自己在探测延迟 —— 记下发送时刻，等对应的 {"_typeId":28} 回来就能算出真 RTT
 			if (data.indexOf('"_typeId":15') >= 0 || data.indexOf('"_typeId": 15') >= 0) conn.pingSentAt = now();
-		} else {
+		} else if (CFG.deepInspect) {
 			// 关键：看客户端发出去的到底是位置（float）还是输入（小字节）
 			if (conn.framesOut > 400) { /* 只留前 400 帧的样本，避免报告膨胀 */ }
 			const hex = hexPreview(data, 96);
@@ -831,9 +845,10 @@
 		return d;
 	}
 
-	function makeSmoother(isAngle, kind) {
+	function makeSmoother(isAngle, kind, sprite) {
 		return {
-			isAngle: isAngle, kind: kind,
+			sprite: sprite || null, isAngle: isAngle, kind: kind,
+			samples: 0, emaStep: 0, emaMax: 0, emaInterval: 16.67, lastWriteT: 0,
 			stored: null, shown: null, init: false,
 			curStep: 0, curSigned: 0, motion: 0, vel: 0, backJumps: 0, fwdJumps: 0,
 			modelIdle: 0, reckonFrames: 0, quietFrames: 0, quietMoved: 0, quietIdle: 0,
@@ -869,11 +884,7 @@
 
 	/** 估算这个轴的"每帧间隔"（ms），用于把滑行摊到指定时间预算里 */
 	function estimateInterval(sm) {
-		const t = sm.times;
-		if (t.length < 3) return 16;
-		const ivs = [];
-		for (let i = 1; i < t.length; i++) ivs.push(t[i] - t[i - 1]);
-		return Math.max(4, median(ivs));
+		return Math.max(4, sm.emaInterval || 16.67);
 	}
 
 	function recomputeProfile(sm) {
@@ -897,9 +908,13 @@
 		for (let i = 0; i < SMOOTHERS.length; i++) {
 			const sm = SMOOTHERS[i];
 			if (!sm.init) continue;
+			// 跳过已销毁/回收池中不可见的子弹与实体，零 CPU 浪费
+			const sp = sm.sprite;
+			if (sp && (sp.visible === false || sp.alive === false || sp.exists === false)) continue;
 
 			sm.lastTickT = t;
-			sm.ready = sm.frameSteps.length >= warmupFramesFor(sm);
+			const warmup = warmupFramesFor(sm);
+			sm.ready = sm.samples >= warmup;
 
 			// —— 结算上一帧：真值在这一帧里一共移动了多少
 			const step = sm.curStep;
@@ -909,14 +924,22 @@
 			sm.curSigned = 0;
 			sm.authStep = 0;
 			if (step > 1e-9) {
-				sm.frameSteps.push(step);
-				if (sm.frameSteps.length > 180) sm.frameSteps.shift();
+				sm.samples++;
+				if (sm.emaStep === 0) {
+					sm.emaStep = step;
+					sm.emaMax = step;
+				} else {
+					// 钳位离群值，避免卡顿跳变污染正常速度基线（O(1)，无数组排序 GC）
+					const capped = Math.min(step, sm.emaStep * 3);
+					sm.emaStep = sm.emaStep * 0.92 + capped * 0.08;
+					sm.emaMax = sm.emaMax * 0.98 + step * 0.02;
+				}
+				sm.profile.med = sm.emaStep;
+				sm.profile.p25 = sm.emaStep * 0.85;
+				sm.profile.p90 = sm.emaMax;
+				sm.profile.n = sm.samples;
 			}
 			if (step > sm.maxStep) sm.maxStep = step;
-			if (++sm.profileAge >= SMOOTH.profileEvery) {
-				sm.profileAge = 0;
-				recomputeProfile(sm);
-			}
 			const p90 = sm.profile.p90;
 			const med = sm.profile.med;
 			// 阈值缓存给 setter：判定"这一笔是本地增量还是服务端修正"
@@ -925,7 +948,7 @@
 
 			// —— 诊断：这一帧的位移是否异常。A 和 B 两种情况都会在这里现形
 			let isJump = false;
-			if (sm.frameSteps.length >= warmupFramesFor(sm)) {
+			if (sm.ready) {
 				const thresh = Math.max(med * SMOOTH.frameJumpFactor, SMOOTH.minFrameStep);
 				if (step > thresh) {
 					isJump = true;
@@ -971,7 +994,7 @@
 				sm.gliding = false;
 				sm.forceSnap = false;
 				SMOOTH.stats.snaps++;
-			} else if (sm.frameSteps.length < warmupFramesFor(sm)) {
+			} else if (!sm.ready) {
 				next = sm.stored;                       // 预热期：绝不干预
 				sm.gliding = false;
 			} else {
@@ -1188,7 +1211,7 @@
 			const read = canDelegate ? (o => desc.get.call(o)) : (() => stored);
 			const write = canDelegate ? ((o, v) => desc.set.call(o, v)) : ((o, v) => { stored = v; });
 
-			const sm = makeSmoother(isAngle, kind);
+			const sm = makeSmoother(isAngle, kind, sprite);
 			sm.flush = function () { write(host, sm.shown); };
 			// 直通读写：渲染钩子用它临时替换/还原，不经过任何平滑逻辑
 			sm.rawRead = function () { return read(host); };
@@ -1207,9 +1230,12 @@
 
 						const t = now();
 
-						// 记录写入时刻：滑行时长按真实帧间隔摊，而不是按写入次数
-						sm.times.push(t);
-						if (sm.times.length > 30) sm.times.shift();
+						// O(1) 记录写入间隔均值，避免高频数组 push/shift GC
+						if (sm.lastWriteT > 0) {
+							const wdt = t - sm.lastWriteT;
+							if (wdt > 2 && wdt < 250) sm.emaInterval = sm.emaInterval * 0.9 + wdt * 0.1;
+						}
+						sm.lastWriteT = t;
 
 						if (!sm.init) { sm.init = true; sm.stored = v; sm.shown = v; }
 
@@ -1226,7 +1252,7 @@
 						// 预热期，或帧循环被节流/挂掉时 → 直接跟随真值。
 						// 宁可退化成一动不动，也绝对不能把坐标冻在旧值上。
 						if (!SMOOTH.enabled ||
-							sm.frameSteps.length < warmupFramesFor(sm) ||
+							!sm.ready ||
 							!sm.lastTickT ||
 							t - sm.lastTickT > SMOOTH.stallTickMs) {
 							sm.shown = v;              // 优化关掉 → 原样跟随游戏真值
@@ -1244,7 +1270,7 @@
 						rec.perAxis[axis].writes++;
 						if (d > rec.maxStep) rec.maxStep = d;
 						if (d > rec.perAxis[axis].maxStep) rec.perAxis[axis].maxStep = d;
-						if (rec.writes % CFG.stackSampleEvery === 0) recordStack(rec, d);
+						if (CFG.deepInspect && rec.writes % CFG.stackSampleEvery === 0) recordStack(rec, d);
 
 						// 默认：状态一律原样透传，绝不改游戏数据（平滑只发生在渲染瞬间）
 						// 只有 stateSmooth 打开时才写回平滑值 —— 那是有害模式，仅用于对照
@@ -1477,7 +1503,7 @@
 			hookTankLike(sprite, (isLocal ? 'LOCAL' : 'ENEMY') + '#' + pid, 0);
 		});
 
-		profileModels(st);
+		if (CFG.deepInspect) profileModels(st);
 	}
 
 	/* 模型字段画像：想按"服务端时间戳"过滤旧状态，就得先知道字段叫什么。
@@ -2139,6 +2165,7 @@
 
 	/** 距上一帧已经多久没动静了（ms） */
 	function networkQuietMs() {
+		if (lastGameFrameT > 0) return now() - lastGameFrameT;
 		const c = primaryConn();
 		if (!c || c.lastT == null) return 0;
 		return now() - c.lastT;
@@ -2285,8 +2312,8 @@
 		/* ---------- 面板本体 ---------- */
 		'#ttn-root{position:fixed;left:0;top:0;z-index:2147483000;width:288px;display:none;',
 		'font:12px/1.5 "Segoe UI",system-ui,-apple-system,"Microsoft YaHei",sans-serif;',
-		'color:#e4e8ef;background:rgba(20,22,28,.95);border:1px solid rgba(255,255,255,.12);border-radius:12px;',
-		'box-shadow:0 12px 34px rgba(0,0,0,.62);backdrop-filter:blur(6px);overflow:hidden;',
+		'color:#e4e8ef;background:rgba(18,20,26,.97);border:1px solid rgba(255,255,255,.12);border-radius:12px;',
+		'box-shadow:0 12px 34px rgba(0,0,0,.62);contain:layout style;will-change:transform;overflow:hidden;',
 		'transform-origin:0 0;user-select:none;-webkit-user-select:none;transition:opacity .22s ease}',
 		'#ttn-root *{box-sizing:border-box}',
 
@@ -2308,7 +2335,7 @@
 		'border-radius:50%;background:#8b93a1;box-shadow:0 7px 20px rgba(0,0,0,.5),0 0 7px 0 currentColor;cursor:pointer;',
 		'transition:transform .14s ease,box-shadow .3s ease,background .4s ease,color .4s ease}',
 		/* hover 不许改尺寸（交接要求同尺寸）；发光/描边在下面统一给（球和圆点同一套） */
-		
+
 		/* 收起提示的那道横线：交接那一帧不能"凭空出现"（用户实测的断层），
 		 * 所以它由 JS 在交接后才淡入，收起时先淡出（.ttn-no-bar 挂在 root 上）。 */
 		'#ttn-dot::after{content:"";position:absolute;left:50%;top:50%;width:10px;height:3px;',
@@ -2425,7 +2452,7 @@
 		'#ttn-ball{position:fixed;left:0;top:0;z-index:2147483100;width:66px;height:66px;box-sizing:border-box;',
 		'border-radius:50%;display:none;flex-direction:column;align-items:center;justify-content:center;',
 		'cursor:pointer;background:rgba(18,20,26,.95);border:3px solid #4ade80;color:#e4e8ef;',
-		'box-shadow:0 6px 20px rgba(0,0,0,.5),0 0 14px -3px currentColor;',
+		'box-shadow:0 6px 20px rgba(0,0,0,.5),0 0 14px -3px currentColor;contain:layout style;will-change:transform;',
 		'pointer-events:auto;user-select:none;touch-action:none;',
 		'font:9px/1.1 "Segoe UI",system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;',
 		/* filter 必须一起过渡：hover 改的就是 brightness()，漏了它那一下就是硬切 */
@@ -5514,14 +5541,16 @@
 		box.__last = text;
 		box.textContent = text;
 		if (first) return;                            // 首次赋值：直接显示，不做动画
-		// 单层位移：从下方 0.42em 处浮上来（位置动画，不裁剪、不闪）
-		box.style.transition = 'none';
-		box.style.transform = 'translateY(.42em)';
-		box.style.opacity = '.45';
-		void box.offsetWidth;                         // 先摆好起点，再交给过渡
-		box.style.transition = '';
-		box.style.transform = '';
-		box.style.opacity = '';
+		// 零重排数字浮入动画：用合成器 WAAPI 替代 void offsetWidth 同步重排
+		if (typeof box.animate === 'function') {
+			try {
+				if (box.__rollAnim) box.__rollAnim.cancel();
+				box.__rollAnim = box.animate(
+					[{ transform: 'translateY(.42em)', opacity: 0.45 }, { transform: 'translateY(0)', opacity: 1 }],
+					{ duration: 220, easing: 'cubic-bezier(.2,.85,.3,1)' }
+				);
+			} catch (e) {}
+		}
 	}
 
 	/** 静态文字（单位、前缀、说明…）：内容不变就完全不碰 */
@@ -5541,10 +5570,10 @@
 	}
 
 	function refreshHud() {
-		if (!CFG.hud) return;
+		if (!CFG.hud || document.hidden) return;
 		sanitizeDragState();
 		ensureHud();
-		if (!hud || hudState.hidden) return;
+		if (!hud || hudState.hidden || (hudState.ball && hudState.ballHidden)) return;
 		/* 动画在飞时禁止周期性刷新写球/面板属性：交给动画自己，结束后下一次 refreshHud 再接管。
 		 * 这是用户"有时候根本不过渡，闪一下直接到终点"的守门（并发写入者会被 trace 记下）。 */
 		if (hudAnim.phase !== 'idle' || ballVis.phase !== 'idle') {
@@ -5972,7 +6001,7 @@
 		conns.forEach(finalizeStall);
 		attachWindowGame();
 		// 游戏脚本可能在 document-start 之后才定义那些精灵类，所以持续补装（幂等，装完就几乎零成本）
-		if (spawnHookTries < 120) { spawnHookTries++; try { installSpawnHooks(); } catch (e) {} }
+		if (spawnHookTries < 20) { spawnHookTries++; try { installSpawnHooks(); } catch (e) {} }
 		// 一旦有游戏连接，就开一条独立的 ping 连接测真 RTT
 		try {
 			const gc = primaryConn();
@@ -5999,7 +6028,7 @@
 		}
 	})();
 
-	setInterval(refreshHud, 250);
+	setInterval(refreshHud, 500);
 
 	window.__TTN__ = {
 		version: VERSION,
@@ -6031,6 +6060,7 @@
 		snapAll: snapAllSmoothers,
 		_tick: tickSmoothers,        // 测试/手动驱动用：正常由 requestAnimationFrame 驱动
 		setSmoothing(on) { SMOOTH.enabled = !!on; if (!SMOOTH.enabled) snapAllSmoothers(); saveHudState(); updateOptLabel(); refreshHud(); return SMOOTH.enabled; },
+		setDeepInspect(on) { CFG.deepInspect = !!on; return CFG.deepInspect; },
 		setLang: setLang,                  // 换语言：立刻生效 + 存档
 		getLang() { return LANG; },
 		langs: LANGS,                      // [[code, displayName], …] 12 国
