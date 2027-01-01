@@ -3,7 +3,7 @@
 // @name:zh-CN   TankTrouble 网络优化
 // @name:ja      TankTrouble ネットワーク最適化
 // @namespace    tt.network.optimization
-// @version      0.7.2
+// @version      0.7.3
 // @description  Richer, more real-time and more accurate network display + real optimization (render-time smoothing, local authority, dead reckoning). No server, no network config, not a VPN.
 // @description:zh-CN 更丰富、更实时、更准确的网络情况显示 + 真正的网络优化（渲染期平滑 / 本地权威 / 静默外推）。不用服务器、不用改网络配置、不是加速器。
 // @author       L-Shy-P
@@ -39,7 +39,7 @@
 
 	if (window.__TTN__) return;
 
-	const VERSION = '0.7.2';
+	const VERSION = '0.7.3';
 	/* ==================== 动画证据通道（animTrace） ====================
 	 * 用户遇到"闪一下直接到终点"时，直接把 __TTN__.trace() 的输出发回来。
 	 * 每条记录：时间 / create|cancel|finish|preempt|skipped-writer / family / name /
@@ -126,6 +126,7 @@
 	}
 	// 变更日志：只记"人看得懂的行为变化"，方便回退时对照
 	const CHANGELOG = [
+	['0.7.3', 'Restore smoothing, entity spawn hooks, round events, and local player detection on TankTrouble\'s ES-module bundle (where window.Game / window.Users / window.UI* are no longer global): hook Phaser.StateManager.prototype (add + one-shot preUpdate/update fallback) internally to capture live UIGameState even if loaded late or alongside other scripts, discover sprite prototypes from active collections without polluting window globals, and fall back to outgoing WebSocket frames for local player IDs. Legacy window.Game / Classy paths remain intact.'],
 	['0.7.2', '用户实测 HUD 完全消失（油猴显示已启用）：控制台实测 hudState={ball:true, hidden:true, ballHidden:true}，装了 0.7.2 之后按 G 依然叫不回来，只有手动 `s.ballHidden=false; s.hidden=false; localStorage.setItem(...)` 再 reload 才恢复。**症状→真因**：① 前几轮给 G 加的 defaultPrevented 让位守卫，会被聊天扩展在 document 捕获阶段给字母键 preventDefault 后触发，于是 G 彻底失效；② Ctrl+Shift+L 只切 hidden、不管 ballHidden，"显示 HUD"时屏幕上仍然什么都没有；③ 比前两条更靠后一步、也是"修了小 bug 却没修掉"的那一半：整块 HUD 关着时按 G，toggleBallHidden() 开头的 `if (hudState.hidden)` 分支只把 ballHidden 取反、改一下 hudState 就 return，**从来没有调用 setHudHidden(false)**，所以屏幕一动不动（hidden 仍是 true）。另外 0.7.2 自己引入了连带回归：setHudHidden() 里"显示整块 HUD 时解除 ballHidden"那段被放在 `if (hudState.hidden === !!on) return;` 之前，于是"本来就显示着"时按 Ctrl+Shift+L 也会把正在飞行的隐藏动画整个撤掉（浏览器回归 no-instant-land-during-ballvis 在 0.7.2 上是红的）。',
 		'**修法**：撤掉 G 的 defaultPrevented 守卫（我们本来就不 preventDefault，不影响别人）；setHudHidden(false) 一并解除 ballHidden 并播放出现动画；G 是最后的安全网 —— 命中 hidden 分支时先 setHudHidden(false) 再 return，同一次按键绝不播两段动画；setHudHidden() 先判"真的改变了显隐"再动状态机，把解除 ballHidden 放到状态机收口之后（新播的出现动画不会再被自己撤一次）。回归 g-recovers-when-hud-hidden（smoke + 浏览器各一条），撤回修复后两条都红。',
 		'**边缘滑行 / 悬停唤回（现在暂时关闭滑行）**：隐藏时曾让球同时丝滑移到最近的屏幕边缘（左右上下取最近、另一轴坐标不变、离边 8px），并在"球消失的位置"建 56×56 热区，鼠标停留 ≥600ms 让球原位显现 —— 这是"按键全被别的脚本吃掉"时找不回脚本的物理安全网。实现：位置走独立的 `translate` 属性通道（与 transform 上的缩小 WAAPI 并行）、16ms rAF 逐帧 easeOutCubic 插值（滑行时长 = 隐藏动画总时长 ×0.75，默认 650ms→488ms），ballVisFinalHidden() 无条件把坐标钉到边缘再写盘；唤回只用一个 document 级 passive pointermove 判距，不插可见 DOM、不吃默认行为；hidden=true 时不唤回；显现后清热区与计时器。现在按用户要求"按 G 就原地消失出现"，滑行默认关闭（开关 `__TTN__.edgeGlide`，默认 false、可写、不写盘）：关闭时 startEdgeGlide()/finishEdgeGlide() 只做无副作用收口，不改 x/y、不落盘、不写 translate 通道，球严格原地消失，热区中心即消失位置；代码一行没删，`__TTN__.edgeGlide = true` 可随时恢复，回归两态各验一次（打开仍滑到最近边 / 关闭坐标严格不变）。调试 API `_nearestEdgeAnchor / _edgeGlideDur / _startEdgeGlide / _ballPose / _settleSplitPose` 全部保留。',
@@ -570,6 +571,21 @@
 		else { conn.binaryIn++; recordBinary(conn, data, t); }
 	}
 
+	const wsLocalIds = new Set();
+	function harvestLocalIdsFromText(text) {
+		if (typeof text !== 'string' || text.length > 2000 || text.indexOf('playerId') < 0) return;
+		const mArr = /"playerIds"\s*:\s*\[([^\]]+)\]/.exec(text);
+		if (mArr) {
+			const ids = mArr[1].match(/"([^"]+)"|\d+/g) || [];
+			for (let i = 0; i < ids.length; i++) {
+				const clean = ids[i].replace(/"/g, '').trim();
+				if (clean && !/bot|laika/i.test(clean)) wsLocalIds.add(clean);
+			}
+		}
+		const mOne = /"playerId"\s*:\s*"?([a-zA-Z0-9_-]+)"?/.exec(text);
+		if (mOne && mOne[1] && !/bot|laika/i.test(mOne[1])) wsLocalIds.add(mOne[1]);
+	}
+
 	function recordOut(conn, data) {
 		if (conn.probe) return;
 		if (conn.foreign) return;                    // 外来连接不参与游戏统计（见 recordIn）
@@ -577,6 +593,7 @@
 		conn.bytesOut += sizeOf(data);
 		if (typeof data === 'string') {
 			if (conn.outSamples.length < 6) conn.outSamples.push(data.slice(0, 300));
+			if (data.length <= 2000 && data.indexOf('playerId') >= 0) harvestLocalIdsFromText(data);
 			// 游戏自己在探测延迟 —— 记下发送时刻，等对应的 {"_typeId":28} 回来就能算出真 RTT
 			if (data.indexOf('"_typeId":15') >= 0 || data.indexOf('"_typeId": 15') >= 0) conn.pingSentAt = now();
 		} else if (CFG.deepInspect) {
@@ -709,7 +726,9 @@
 		stateSnapshots: 0,
 		stateFromHook: null,      // 从 Classy 钩子里抓到的活状态实例
 		stateFoundVia: null,      // 最终用的是哪个来源
-		discoveryInfo: null       // 一直找不到时留下的诊断快照
+		discoveryInfo: null,      // 一直找不到时留下的诊断快照
+		roundModelFromHook: null, // 新版 ES 模块打包里抓到的 RoundModel
+		phaserHooked: false       // 是否已挂上 Phaser.StateManager 钩子
 	};
 
 	/* "哪个坦克是我的" —— 各版本 API 名字不一样，这里把能试的都试一遍。
@@ -770,6 +789,32 @@
 				}
 			}
 		} catch (e) {}
+
+		if (st) {
+			const holders = [st.gameController, st.roundController];
+			for (let h = 0; h < holders.length; h++) {
+				const ctrl = holders[h];
+				if (!ctrl || typeof ctrl !== 'object') continue;
+				const fns = ['getLocalPlayerIds', 'getOwnPlayerIds', 'getAllPlayerIds'];
+				for (let i = 0; i < fns.length; i++) {
+					try {
+						if (typeof ctrl[fns[i]] === 'function' && take(ctrl[fns[i]](), 'controller.' + fns[i] + '()')) {
+							localIdsInfo.via = via;
+							return out;
+						}
+					} catch (e) {}
+				}
+				const props = ['localPlayerIds', 'ownPlayerIds'];
+				for (let i = 0; i < props.length; i++) {
+					try { if (take(ctrl[props[i]], 'controller.' + props[i])) { localIdsInfo.via = via; return out; } } catch (e) {}
+				}
+			}
+		}
+
+		if (wsLocalIds.size && take(wsLocalIds, 'ws-outgoing')) {
+			localIdsInfo.via = via;
+			return out;
+		}
 
 		// 全都没找到：留一次现场，便于下次报告定位
 		if (!localIdsInfo.dumped) {
@@ -1565,7 +1610,7 @@
 	function probeGame() {
 		// 快路径：Classy 钩子已经抓到了活的状态实例，直接用，不做任何扫描
 		const hooked = tankWatch.stateFromHook;
-		if (hooked && hooked.tankSprites) { attachFromState(hooked, 'classy-hook'); return; }
+		if (hooked && hooked.tankSprites) { attachFromState(hooked, tankWatch.stateFoundVia || 'classy-hook'); hookBundledEntities(hooked); return; }
 
 		// 慢路径（只在还没抓到实例时走，且每秒最多一次全窗口扫描）
 		const cands = stateCandidates();
@@ -1581,7 +1626,7 @@
 	/** 挂钩服务端回合事件分发器：统计事件频率 + 顺便抓状态实例 */
 	function hookRoundEvents() {
 		const S = window.Game && window.Game.UIGameState;
-		if (!S || S.__ttnHooked) return;
+		if (!S || S.__ttnHooked || (S.prototype && S.prototype.__ttnRoundHooked)) return;
 		try {
 			if (typeof S.getMethod !== 'function' || typeof S.method !== 'function') return;
 
@@ -1632,7 +1677,8 @@
 
 	function roundEventNames() {
 		try {
-			const E = window.RoundModel && window.RoundModel._EVENTS;
+			const RM = window.RoundModel || tankWatch.roundModelFromHook;
+			const E = RM && RM._EVENTS;
 			if (!E) return null;
 			const out = {};
 			Object.keys(E).forEach(k => { out[E[k]] = k; });
@@ -1743,6 +1789,217 @@
 			} catch (e) { /* 某些原型不可写就跳过 */ }
 		}
 		return added;
+	}
+
+	function hookSpriteProto(proto, clsName) {
+		if (!proto || typeof proto.spawn !== 'function' || proto.__ttnSpawn) return false;
+		if (skipEntityClass(clsName)) {
+			proto.__ttnSpawn = true;
+			if (entityStats.skipped.indexOf(clsName) < 0) entityStats.skipped.push(clsName);
+			return false;
+		}
+		try {
+			const orig = proto.spawn;
+			proto.spawn = function () {
+				const r = orig.apply(this, arguments);
+				try { onEntitySpawn(this, clsName); } catch (e) { /* 绝不能影响游戏 */ }
+				return r;
+			};
+			proto.__ttnSpawn = true;
+			if (entityStats.hookedClasses.indexOf(clsName) < 0) entityStats.hookedClasses.push(clsName);
+			return true;
+		} catch (e) { return false; }
+	}
+
+	/** 从活的 UIGameState 集合里发现实体原型并挂上 spawn()，不往 window 上暴露任何全局变量 */
+	function hookBundledEntities(st) {
+		if (!st || typeof st !== 'object') return 0;
+		let added = 0;
+		const specs = [
+			['tankSprites', 'UITankSprite', false],
+			['projectiles', 'UIProjectileSprite', true],
+			['traps', 'UITrapSprite', true],
+			['collectibles', 'UICollectibleSprite', true]
+		];
+		for (let i = 0; i < specs.length; i++) {
+			const dict = st[specs[i][0]];
+			const clsName = specs[i][1];
+			const attachLive = specs[i][2];
+			if (!dict || typeof dict !== 'object') continue;
+			let keys;
+			try { keys = Object.keys(dict); } catch (e) { continue; }
+			for (let j = 0; j < keys.length; j++) {
+				const obj = dict[keys[j]];
+				if (!obj || typeof obj !== 'object') continue;
+				const proto = obj.constructor && obj.constructor.prototype;
+				if (proto && !proto.__ttnSpawn && hookSpriteProto(proto, clsName)) added++;
+				if (attachLive && !obj.__ttn) attachEntity(obj, clsName);
+			}
+		}
+		return added;
+	}
+
+	function captureRoundModel(st, arg1) {
+		if (tankWatch.roundModelFromHook) return;
+		const cands = [
+			arg1,
+			arg1 && arg1.constructor,
+			arg1 && arg1.model,
+			arg1 && arg1.model && arg1.model.constructor,
+			st && st.roundController && st.roundController.model,
+			st && st.roundController && st.roundController.model && st.roundController.model.constructor
+		];
+		for (let i = 0; i < cands.length; i++) {
+			if (cands[i] && cands[i]._EVENTS) { tankWatch.roundModelFromHook = cands[i]; return; }
+		}
+	}
+
+	function hookPhaserGameState(st, via) {
+		if (!st || typeof st !== 'object') return;
+		tankWatch.stateFromHook = st;
+		tankWatch.stateFoundVia = via || 'phaser-state-add';
+		const proto = Object.getPrototypeOf(st);
+		if (!proto || proto === Object.prototype) return;
+
+		if (typeof proto.create === 'function' && !proto.__ttnCreateHooked) {
+			try {
+				const origCreate = proto.create;
+				proto.create = function () {
+					tankWatch.stateFromHook = this;
+					tankWatch.stateFoundVia = via || 'phaser-state-add';
+					const res = origCreate.apply(this, arguments);
+					try { hookBundledEntities(this); probeGame(); } catch (e) {}
+					return res;
+				};
+				proto.__ttnCreateHooked = true;
+			} catch (e) {}
+		}
+
+		if (typeof proto._roundEventHandler === 'function' && !proto.__ttnRoundHooked &&
+			!(window.Game && window.Game.UIGameState && window.Game.UIGameState.__ttnHooked)) {
+			try {
+				const origRound = proto._roundEventHandler;
+				proto._roundEventHandler = function () {
+					try {
+						const self = arguments[0];
+						if (self && typeof self === 'object' && self.tankSprites) {
+							tankWatch.stateFromHook = self;
+							tankWatch.stateFoundVia = tankWatch.stateFoundVia || 'phaser-state-add';
+						}
+						captureRoundModel(self || tankWatch.stateFromHook, arguments[1]);
+						const evt = arguments[2];
+						const e = tankWatch.roundEvents.get(evt) || { n: 0, lastT: 0 };
+						e.n++;
+						e.lastT = Date.now();
+						tankWatch.roundEvents.set(evt, e);
+						const names = roundEventNames();
+						const name = names && names[evt];
+						if (name && !/COLLISION/i.test(name) && /MAZE|ROUND|CELEBRATION|CHANGED|CHICKENED|RESET/i.test(name)) {
+							snapAllSmoothers();
+						}
+						if (name && /CREATED|SET|STARTED/i.test(name)) probeGame();
+					} catch (e) {}
+					const res = origRound.apply(this, arguments);
+					try {
+						const cur = (arguments[0] && arguments[0].tankSprites) ? arguments[0] : tankWatch.stateFromHook;
+						if (cur) hookBundledEntities(cur);
+					} catch (e) {}
+					return res;
+				};
+				proto.__ttnRoundHooked = true;
+			} catch (e) {}
+		}
+	}
+
+	function findGameStateInManager(mgr) {
+		if (!mgr || typeof mgr !== 'object') return null;
+		try {
+			if (typeof mgr.getCurrentState === 'function') {
+				const cur = mgr.getCurrentState();
+				if (cur && typeof cur === 'object' && 'tankSprites' in cur) return cur;
+			}
+		} catch (e) {}
+		try {
+			const states = mgr.states;
+			if (states && typeof states === 'object') {
+				if (states.Game && typeof states.Game === 'object' && 'tankSprites' in states.Game) return states.Game;
+				const ks = Object.keys(states);
+				for (let i = 0; i < ks.length; i++) {
+					const s = states[ks[i]];
+					if (s && typeof s === 'object' && 'tankSprites' in s) return s;
+				}
+			}
+		} catch (e) {}
+		return null;
+	}
+
+	function patchPhaser(Phaser) {
+		if (!Phaser || tankWatch.phaserHooked) return false;
+		const SM = Phaser.StateManager && Phaser.StateManager.prototype;
+		if (!SM || typeof SM.add !== 'function') return false;
+		if (SM.add.__ttnPhaserWrapped) { tankWatch.phaserHooked = true; return true; }
+		try {
+			const origAdd = SM.add;
+			const wrappedAdd = function (key, st) {
+				try {
+					if (st && typeof st === 'object' && (key === 'Game' || 'tankSprites' in st)) {
+						hookPhaserGameState(st, 'phaser-state-add');
+					}
+				} catch (e) {}
+				return origAdd.apply(this, arguments);
+			};
+			wrappedAdd.__ttnPhaserWrapped = true;
+			SM.add = wrappedAdd;
+
+			// 晚挂载兜底：如果游戏在 patchPhaser 之前就已经 state.add("Game", ...) 完毕
+			// （例如其它脚本覆盖了 window.Phaser setter），则在下一帧 preUpdate/update 里
+			// 抓出活的 UIGameState，抓到后立刻恢复原方法，零长期开销。
+			['preUpdate', 'update'].forEach(function (fnName) {
+				const origFn = SM[fnName];
+				if (typeof origFn !== 'function' || origFn.__ttnPhaserLate) return;
+				const wrappedFn = function () {
+					if (!tankWatch.stateFromHook) {
+						const found = findGameStateInManager(this);
+						if (found) {
+							hookPhaserGameState(found, 'phaser-state-' + fnName);
+							try { probeGame(); } catch (e) {}
+						}
+					}
+					if (tankWatch.stateFromHook && SM[fnName] === wrappedFn) {
+						try { SM[fnName] = origFn; } catch (e) {}
+					}
+					return origFn.apply(this, arguments);
+				};
+				wrappedFn.__ttnPhaserLate = true;
+				try { SM[fnName] = wrappedFn; } catch (e) {}
+			});
+
+			tankWatch.phaserHooked = true;
+			return true;
+		} catch (e) { return false; }
+	}
+
+	function installPhaserHook() {
+		if (tankWatch.phaserHooked) return true;
+		if (window.Phaser) return patchPhaser(window.Phaser);
+		if (installPhaserHook._watching) return false;
+		installPhaserHook._watching = true;
+		try {
+			const prev = Object.getOwnPropertyDescriptor(window, 'Phaser');
+			if (prev && prev.configurable === false) return false;
+			let _phaser = prev && prev.get ? prev.get.call(window) : (prev ? prev.value : undefined);
+			Object.defineProperty(window, 'Phaser', {
+				configurable: true,
+				enumerable: prev ? prev.enumerable !== false : true,
+				get: function () { return prev && prev.get ? prev.get.call(window) : _phaser; },
+				set: function (val) {
+					_phaser = val;
+					if (prev && prev.set) prev.set.call(window, val);
+					if (val) patchPhaser(val);
+				}
+			});
+		} catch (e) {}
+		return false;
 	}
 
 	/* ============================ ②b 区域/线路质量探针 ============================ */
@@ -5952,7 +6209,7 @@
 			else if (cur && cur.__ttnWrapped) ws = 'ttn-chained';
 			else if (cur === RealWS) ws = 'native-not-wrapped';
 			else ws = 'foreign';
-			return { ws: ws, hasRealWS: (typeof RealWS === 'function'), hasWrappedWS: (typeof WrappedWS === 'function') };
+			return { ws: ws, hasRealWS: (typeof RealWS === 'function'), hasWrappedWS: (typeof WrappedWS === 'function'), phaser: !!tankWatch.phaserHooked };
 		} catch (e) { return { ws: 'unknown', err: String(e && e.message) }; }
 	}
 
@@ -5976,6 +6233,7 @@
 	let spawnHookTries = 0;
 	/** 挂载窗口件的两件幂等活：找状态实例 + 挂钩回合事件分发器 */
 	function attachWindowGame() {
+		try { installPhaserHook(); } catch (e) {}
 		try { probeGame(); } catch (e) {}
 		try { hookRoundEvents(); } catch (e) {}
 	}
@@ -5987,6 +6245,10 @@
 	 * 挂上时刻 = Game 出现后 **+1018ms**；这里在前 5 秒加密试探（250ms 级），实测降到 **+618ms**，
 	 * 把步进再收紧到 250~400ms 后更稳定。之后回到每秒一次的常态节奏。
 	 * 全部幂等：hookRoundEvents 有 __ttnHooked 短路、probeGame 命中快路径就返回，代价可忽略。 */
+	const phaserFastPoll = setInterval(function () {
+		try { if (installPhaserHook()) clearInterval(phaserFastPoll); } catch (e) {}
+	}, 30);
+	setTimeout(function () { clearInterval(phaserFastPoll); }, 10000);
 	[0, 250, 500, 750, 1000, 1300, 1600, 1900, 2200, 2600, 3000, 3500, 4000, 4800].forEach(function (d) {
 		if (d === 0) { attachWindowGame(); return; }
 		setTimeout(attachWindowGame, d);
@@ -6056,6 +6318,7 @@
 		_grade: { avg: gradeAvg, max: gradeMax, stability: gradeStability },
 		_overallColor: overallColor,
 		installSpawnHooks: installSpawnHooks,
+		installPhaserHook: installPhaserHook,
 		localPlayerIds: localPlayerIds,
 		snapAll: snapAllSmoothers,
 		_tick: tickSmoothers,        // 测试/手动驱动用：正常由 requestAnimationFrame 驱动
